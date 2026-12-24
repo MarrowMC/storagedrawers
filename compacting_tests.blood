@@ -1,0 +1,202 @@
+namespace storagedrawers
+
+// Compacting drawer unit & seeded 10,000-op cross-tier conservation / anti-dupe
+// property tests, plus `MRC2` dynamic 2-way recipe lookup and `VCAT` parser tests.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ct_xorshift(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+priv fn ct_in(k: u64, c: i64) -> craft.Ingredient {
+    let mi: craft.MrcpIngredient = craft.MrcpIngredient { key_or_tag: k, count: c, is_tag: false, match_meta: false, reusable: false, slot_idx: craft.MRCP_SLOT_ANY, remaining_item: 0u64 }
+    mi.to_ingredient()
+}
+
+priv fn ct_out(k: u64, c: i64) -> craft.Output {
+    craft.Output { key: k, count: c, chance_bps: 10000u16 }
+}
+
+test "sd_compacting_mrc2_two_way_and_vcat_parsing" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+
+    // Build a valid VCAT v1 buffer with 1 item (ender_pearl, max_stack=16).
+    let pearl_id: str = "minecraft:ender_pearl"
+    let pearl_nm: str = "Ender Pearl"
+    let pearl_h: u64 = content.id_hash_full(pearl_id)
+    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u32 = (16u64 + 20u64 + pearl_id.len() + pearl_nm.len()).to_u32()
+    vb.push_u32_le(0x5441_4356u32)
+    vb.push_byte(1u8)
+    vb.push_byte(0u8)
+    vb.push_byte(0u8)
+    vb.push_byte(0u8)
+    vb.push_u32_le(1u32)
+    vb.push_u32_le(total)
+    vb.push_byte(0u8)
+    vb.push_byte(16u8)
+    vb.push_u16_le(pearl_id.len().to_u16())
+    vb.push_u16_le(pearl_nm.len().to_u16())
+    vb.push_u16_le(0u16)
+    vb.push_u32_le(0u32)
+    vb.push_u64_le(pearl_h)
+    vb.push_str(pearl_id)
+    vb.push_str(pearl_nm)
+    assert ic.load_vcat(vb.view_of()) == 1u32
+    assert ic.max_stack_of(ids, pearl_h) == 16u16
+    assert ic.name_of(ids, pearl_h) == "Ender Pearl"
+    // Truncated/bad-magic VCAT fails closed.
+    assert ic.load_vcat(vb.view_of()[0u64..10u64]) == 0u32
+    assert ic.load_vcat([0u8; 16]) == 0u32
+
+    // Build an MRC2 graph:
+    // - iron_block <-> 9 iron_ingot <-> 9 iron_nugget (valid 2-way 3-tier!)
+    // - quartz_block <- 4 quartz (1-way ONLY -> MUST be rejected!)
+    // - dupe_block <- 4 dupe_item, dupe_block -> 9 dupe_item (asymmetric -> MUST be rejected!)
+    let blk: u64 = content.id_hash_full("minecraft:iron_block")
+    let ing: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let qb: u64 = content.id_hash_full("minecraft:quartz_block")
+    let q: u64 = content.id_hash_full("minecraft:quartz")
+    let db: u64 = content.id_hash_full("test:dupe_block")
+    let di: u64 = content.id_hash_full("test:dupe_item")
+
+    let mb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let _ = mb.add_shapeless(1u32, [ct_in(ing, 9i64)], [ct_out(blk, 1i64)], "iron_block")
+    let _ = mb.add_shapeless(2u32, [ct_in(blk, 1i64)], [ct_out(ing, 9i64)], "iron_ingot_from_block")
+    let _ = mb.add_shapeless(3u32, [ct_in(nug, 9i64)], [ct_out(ing, 1i64)], "iron_ingot_from_nug")
+    let _ = mb.add_shapeless(4u32, [ct_in(ing, 1i64)], [ct_out(nug, 9i64)], "iron_nug_from_ingot")
+    let _ = mb.add_shapeless(5u32, [ct_in(q, 4i64)], [ct_out(qb, 1i64)], "quartz_block_1way")
+    let _ = mb.add_shapeless(6u32, [ct_in(di, 4i64)], [ct_out(db, 1i64)], "dupe_fwd")
+    let _ = mb.add_shapeless(7u32, [ct_in(db, 1i64)], [ct_out(di, 9i64)], "dupe_rev")
+    let raw: Vec<u8> = craft.MrcpBuilder.finish(move mb)
+
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    assert cr.ingest_mrc2(raw.view_of()) == 2u32
+    assert cr.find_higher(ic, q) is .None
+    assert cr.find_higher(ic, di) is .None
+
+    // Seeding with middle tier (iron_ingot) resolves [block(81), ingot(9), nugget(1)], seed_slot=1.
+    let ch: CompChain = cr.resolve_chain(ic, ids, ing, 0u32, 64u16, 3u8, true)
+    assert ch.open_slots == 3u8 && ch.seed_slot == 1u8
+    assert ch.items == [blk, ing, nug]
+    assert ch.conv_rate == [81u32, 9u32, 1u32]
+
+    // Metadata-bearing item does NOT expand into multi-tier (prevents component stripping).
+    let ch_meta: CompChain = cr.resolve_chain(ic, ids, ing, 42u32, 64u16, 3u8, true)
+    assert ch_meta.open_slots == 1u8 && ch_meta.conv_rate == [1u32, 0u32, 0u32]
+
+    // Default explicit rule: clay <-> 4 clay_ball.
+    let clay: u64 = content.id_hash_full("minecraft:clay")
+    let ball: u64 = content.id_hash_full("minecraft:clay_ball")
+    let ch_clay: CompChain = cr.resolve_chain(ic, ids, ball, 0u32, 64u16, 2u8, true)
+    assert ch_clay.open_slots == 2u8 && ch_clay.items[0u64] == clay && ch_clay.items[1u64] == ball
+    assert ch_clay.conv_rate == [4u32, 1u32, 0u32]
+}
+
+test "sd_compacting_10000_op_conservation_and_anti_dupe_property" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let blk: u64 = content.id_hash_full("minecraft:iron_block")
+    let ing: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    cr.add_rule(blk, ing, 9u32)
+    cr.add_rule(ing, nug, 9u32)
+    let tier_items: [u64; 3] = [blk, ing, nug]
+    let tier_rates: [i64; 3] = [81i64, 9i64, 1i64]
+
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), BLK_COMP_3, content.FACE_NORTH, cfg)
+    // Exact base-unit ledger: total_in - total_out - total_voided == d.comp.pooled_count.
+    let ledger: i64 = 0i64
+    let rng: u64 = 0xCAFE_BABE_1234_5678u64
+    let step: u32 = 0u32
+    while step < 10_000u32 {
+        let r: u64 = ct_xorshift(mut rng)
+        let op: u64 = r % 10u64
+        let t: u64 = (r >> 8u64) % 3u64
+        let amt: i64 = (((r >> 16u64) % 500u64) + 1u64).to_i64()
+        if op < 5u64 {
+            // Insert (occasionally huge near i32.MAX to test overflow safety).
+            let offer_n: i64 = if (r % 97u64) == 0u64 { SD_I32_MAX } else { amt }
+            let sim_before: i64 = d.comp.pooled_count
+            let sim_res: InsertResult = d.insert_slot(t, SdStack.new(tier_items[t], 0u32, 64u16, offer_n), true, false, true, cfg, ids, ic, cr, false)
+            assert d.comp.pooled_count == sim_before
+            let res: InsertResult = d.insert_slot(t, SdStack.new(tier_items[t], 0u32, 64u16, offer_n), true, false, false, cfg, ids, ic, cr, false)
+            assert res == sim_res
+            assert res.accepted == res.stored + res.voided
+            if !d.upgrades.has_void { assert res.voided == 0i64 }
+            ledger += res.stored * tier_rates[t]
+        } else if op < 8u64 {
+            let sim_before: i64 = d.comp.pooled_count
+            let sim_out: SdStack = d.extract_slot(t, amt, true)
+            assert d.comp.pooled_count == sim_before
+            let out: SdStack = d.extract_slot(t, amt, false)
+            assert out == sim_out
+            if !out.is_empty() {
+                assert out.item_hash == tier_items[t]
+                ledger -= out.count * tier_rates[t]
+            }
+        } else if op == 8u64 {
+            // Toggle lock key.
+            let _ = d.apply_key(.Drawer, PlayerUuid.of(1u64, 1u64), cfg)
+        } else {
+            // Toggle void upgrade on slot 0 or try storage upgrade on slot 1.
+            if d.upgrades.slots[0u64].kind == .Void {
+                let _ = d.set_upgrade(0u64, UpgradeEntry.empty(), cfg)
+            } else {
+                let _ = d.set_upgrade(0u64, UpgradeEntry { kind: .Void, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg)
+            }
+            if (r & 1024u64) != 0u64 {
+                if d.upgrades.slots[1u64].kind == .None {
+                    let _ = d.set_upgrade(1u64, UpgradeEntry { kind: .StorageNetherite, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg)
+                } else {
+                    let _ = d.set_upgrade(1u64, UpgradeEntry.empty(), cfg)
+                }
+            }
+        }
+        assert d.comp.pooled_count == ledger
+        assert d.comp.pooled_count >= 0i64 && d.comp.pooled_count <= SD_I32_MAX
+        if !d.comp.is_unassigned() {
+            // Non-overlapping remainder_count MUST sum to exact pooled_count!
+            let rem_sum: i64 = d.comp.remainder_count(0u64) * 81i64
+                + d.comp.remainder_count(1u64) * 9i64
+                + d.comp.remainder_count(2u64)
+            assert rem_sum == d.comp.pooled_count
+            let pm: i64 = d.comp.pool_max(d.stack_capacity(cfg), d.upgrades.has_unlimited)
+            assert d.comp.pooled_count <= pm
+        }
+        step += 1u32
+    }
+
+    // Verify same-tick cross-tier PortBus extract cannot phantom-dupe!
+    let w: SdWorld = SdWorld.new()
+    let p: BlockCoord = BlockCoord.new(0i32, 5i32, 64i32, 5i32)
+    w.put_drawer(DrawerNode.new(p, BLK_COMP_3, content.FACE_NORTH, cfg))
+    assert sd_port_insert(mut w, p, SdStack.new(blk, 0u32, 64u16, 1i64), false, cfg, ids, ic, cr, false).stored == 1i64
+    let e_blk: SdStack = sd_port_extract(mut w, p, blk, 0u32, 1i64, false, cfg)
+    let e_ing: SdStack = sd_port_extract(mut w, p, ing, 0u32, 9i64, false, cfg)
+    let e_nug: SdStack = sd_port_extract(mut w, p, nug, 0u32, 81i64, false, cfg)
+    assert e_blk.count == 1i64 && e_ing.is_empty() && e_nug.is_empty()
+
+    // Verify DropMode.Drop on compacting drawer drops exact base-unit equivalent (no triple dupe!).
+    let d2: DrawerNode = DrawerNode.new(p, BLK_COMP_3, content.FACE_NORTH, cfg)
+    let _ = d2.insert_slot(0u64, SdStack.new(nug, 0u32, 64u16, 200i64), true, false, false, cfg, ids, ic, cr, false)
+    let drops: Vec<SdStack> = d2.collect_drop_mode_items(ids, cfg)
+    let drop_units: i64 = 0i64
+    let k: u64 = 0u64
+    while k < drops.len() {
+        if drops[k].item_hash == blk { drop_units += drops[k].count * 81i64 }
+        if drops[k].item_hash == ing { drop_units += drops[k].count * 9i64 }
+        if drops[k].item_hash == nug { drop_units += drops[k].count }
+        k += 1u64
+    }
+    assert drop_units == 200i64 // 2*81 + 4*9 + 2 = 200
+}

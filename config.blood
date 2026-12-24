@@ -1,0 +1,604 @@
+namespace storagedrawers
+
+// Complete common and client configuration matching upstream `ModCommonConfig`
+// and `ModClientConfig` (Storage Drawers 26.3.0.2).
+
+/// Behavior when a populated drawer block is broken.
+@derive(Copy, Eq)
+pub enum DropMode {
+    /// Retain stored items and upgrades inside the dropped drawer item (default).
+    Keep
+    /// Drop upgrades and stored items into the world up to `drop_stack_limit` stacks.
+    Drop
+    /// Void stored items and upgrades when broken.
+    Void
+}
+
+/// One explicit `<big_item>, <small_item>, <amount>` compacting rule.
+@derive(Copy, Eq)
+pub struct CompRule {
+    /// Canonical `xxh64` of the higher-tier (compressed) item.
+    pub upper: u64
+    /// Canonical `xxh64` of the lower-tier (uncompressed) item.
+    pub lower: u64
+    /// Number of `lower` items per 1 `upper` item (`2..=64`).
+    pub conv_rate: u32
+}
+
+/// Per-tier magnet upgrade configuration.
+@derive(Copy, Eq)
+pub struct MagnetTierCfg {
+    /// Whether this magnet tier is enabled.
+    pub enabled: bool
+    /// Horizontal pickup radius in blocks.
+    pub horz: i32
+    /// Upward pickup radius in blocks.
+    pub up: i32
+    /// Downward pickup radius in blocks.
+    pub down: i32
+    /// Tick interval after successfully collecting an item.
+    pub active_speed: u32
+    /// Base tick interval when no item was collected.
+    pub idle_speed: u32
+}
+
+/// Per-player synced client interaction preferences (`PlayerConfig`).
+@derive(Copy, Eq)
+pub struct PlayerPrefs {
+    /// Invert Shift on extraction (tap = full stack, Shift = 1 item).
+    pub invert_shift: bool
+    /// Invert left-click and right-click actions on drawers.
+    pub invert_click: bool
+}
+
+/// Returns default `PlayerPrefs` (`false`, `false`).
+@budget(max_heap_allocs: 0)
+pub fn PlayerPrefs.default_prefs() -> PlayerPrefs {
+    PlayerPrefs { invert_shift: false, invert_click: false }
+}
+
+/// Full Storage Drawers configuration (common + client).
+pub struct SdConfig {
+    /// `General.debugTrace` (default `false`).
+    pub debug_trace: bool
+    /// `General.enableUI` (default `true`).
+    pub enable_ui: bool
+    /// `General.logStartupActivity` (default `true`).
+    pub log_startup_activity: bool
+    /// `General.configVersion` (default `2`).
+    pub config_version: u32
+
+    /// `Drawers.baseStackStorage` (default `1`).
+    pub base_stack_storage: i32
+    /// `Drawers.Blocks.FullStorage1x1.unitsPerSlot` (default `32`).
+    pub units_full_1: i32
+    /// `Drawers.Blocks.FullStorage1x2.unitsPerSlot` (default `16`).
+    pub units_full_2: i32
+    /// `Drawers.Blocks.FullStorage2x2.unitsPerSlot` (default `8`).
+    pub units_full_4: i32
+    /// `Drawers.Blocks.FullCompacting.unitsPerSlot` (default `32`).
+    pub units_full_comp: i32
+    /// `Drawers.Blocks.HalfStorage1x1.unitsPerSlot` (default `16`).
+    pub units_half_1: i32
+    /// `Drawers.Blocks.HalfStorage1x2.unitsPerSlot` (default `8`).
+    pub units_half_2: i32
+    /// `Drawers.Blocks.HalfStorage2x2.unitsPerSlot` (default `4`).
+    pub units_half_4: i32
+    /// `Drawers.Blocks.HalfCompacting.unitsPerSlot` (default `16`).
+    pub units_half_comp: i32
+
+    /// `Drawers.Compacting.enabled` (default `true`).
+    pub compacting_enabled: bool
+    /// `Drawers.Compacting.enableExtraCompactingRules` (default `true`).
+    pub enable_extra_comp_rules: bool
+    /// `Drawers.Compacting.compactingRules` (default `minecraft:clay, minecraft:clay_ball, 4`).
+    pub comp_rules: Vec<CompRule>
+
+    /// `Drawers.Filled.heavyDrawers` (default `false`).
+    pub filled_heavy: bool
+    /// `Drawers.Filled.canStoreInDrawers` (default `false`).
+    pub filled_can_store_in_drawers: bool
+    /// `Drawers.Filled.canStoreInContainers` (default `false`).
+    pub filled_can_store_in_containers: bool
+
+    /// `Drawers.Detached.enable` (default `true`).
+    pub detached_enable: bool
+    /// `Drawers.Detached.heavyDrawers` (default `false`).
+    pub detached_heavy: bool
+    /// `Drawers.Detached.forceMaxCapacityCheck` (default `false`).
+    pub detached_force_max_cap: bool
+    /// `Drawers.Detached.canStoreInContainers` (default `false`).
+    pub detached_can_store_in_containers: bool
+
+    /// `Drawers.Framed.enable` (default `true`).
+    pub framed_enable: bool
+    /// `Drawers.Framed.enforceSolidMaterials` (default `true`).
+    pub framed_enforce_solid: bool
+    /// `Drawers.Framed.enforceOpaqueMaterials` (default `false`).
+    pub framed_enforce_opaque: bool
+    /// `Drawers.Framed.materialDenyList` (canonical `xxh64` hashes).
+    pub material_deny: Set<u64>
+
+    /// `Drawers.Storage.storeDenyList` (default `storagedrawers:creative_vending_upgrade`).
+    pub store_deny: Set<u64>
+    /// `Drawers.Storage.dropMode` (default `Keep`).
+    pub drop_mode: DropMode
+    /// `Drawers.Storage.dropStackLimit` (default `32`).
+    pub drop_stack_limit: u32
+
+    /// `Controller.controllerRange` (default `50`, Chebyshev distance).
+    pub controller_range: i32
+
+    /// `Upgrades.StorageTiers.*.enableUpgrade` for levels `1..=7` (index `level - 1`).
+    pub storage_enabled: [bool; 7]
+    /// `Upgrades.StorageTiers.*.storageMultiplier` for levels `1..=7` (`2,4,8,16,64,256,2048`).
+    pub storage_mult: [i32; 7]
+    /// `Upgrades.Balance.enableUpgrade`.
+    pub enable_balance: bool
+    /// `Upgrades.Conversion.enableUpgrade`.
+    pub enable_conversion: bool
+    /// `Upgrades.CreativeStorage.enableUpgrade`.
+    pub enable_creative_storage: bool
+    /// `Upgrades.CreativeVending.enableUpgrade`.
+    pub enable_creative_vending: bool
+    /// `Upgrades.FillLevel.enableUpgrade`.
+    pub enable_fill_level: bool
+    /// `Upgrades.Illumination.enableUpgrade`.
+    pub enable_illumination: bool
+    /// `Upgrades.Illumination.illuminationLevel` (`0..=15`, default `13`).
+    pub illumination_level: u8
+    /// `Upgrades.Illumination.minIlluminationLevel` (`0..=15`, default `1`).
+    pub min_illumination_level: u8
+    /// `Upgrades.Hopper.enableUpgrade`.
+    pub enable_hopper: bool
+    /// `Upgrades.OneStack.enableUpgrade`.
+    pub enable_one_stack: bool
+    /// `Upgrades.Portability.enableUpgrade`.
+    pub enable_portability: bool
+    /// `Upgrades.Redstone.enableUpgrade`.
+    pub enable_redstone: bool
+    /// `Upgrades.Redstone.enableMinUpgrade`.
+    pub enable_redstone_min: bool
+    /// `Upgrades.Redstone.enableMaxUpgrade`.
+    pub enable_redstone_max: bool
+    /// `Upgrades.Redstone.analogOutput` (default `true` = comparator output).
+    pub redstone_analog_output: bool
+    /// `Upgrades.Remote.enableUpgrade`.
+    pub enable_remote: bool
+    /// `Upgrades.Remote.enableGroupUpgrade`.
+    pub enable_remote_group: bool
+    /// `Upgrades.Remote.maxRange` (`0` = use `controller_range`).
+    pub remote_max_range: i32
+    /// `Upgrades.Remote.maxGroupRange` (`0` = use `controller_range`).
+    pub remote_max_group_range: i32
+    /// `Upgrades.Void.enableUpgrade`.
+    pub enable_void: bool
+
+    /// `Upgrades.Magnet.additiveRange` (default `true`).
+    pub magnet_additive: bool
+    /// `Upgrades.Magnet.maxRange` `[horz, up, down]` (default `[24, 8, 0]`).
+    pub magnet_max_range: [i32; 3]
+    /// `Upgrades.Magnet.Level1..3`.
+    pub magnet_tiers: [MagnetTierCfg; 3]
+
+    /// `Upgrades.Conversion` allowed tag hashes (`oreTypes x oreMaterials` + `tagAllowList`).
+    pub conv_tag_allow: Vec<u64>
+    /// `Upgrades.Conversion.tagDenyList` hashes.
+    pub conv_tag_deny: Set<u64>
+    /// `Upgrades.Conversion.itemEquivalenceGroups` (each inner vec is a group of item hashes).
+    pub conv_equiv_groups: Vec<Vec<u64>>
+
+    /// `Tools.DrawerKey.enable`.
+    pub enable_drawer_key: bool
+    /// `Tools.QuantifyKey.enable`.
+    pub enable_quantify_key: bool
+    /// `Tools.QuantifyKey.showDefault` (default `false`).
+    pub quantify_show_default: bool
+    /// `Tools.ConcealmentKey.enable`.
+    pub enable_concealment_key: bool
+    /// `Tools.PersonalKey.enable`.
+    pub enable_personal_key: bool
+    /// `Tools.PriorityKey.enable`.
+    pub enable_priority_key: bool
+    /// `Tools.SuspendKey.enable`.
+    pub enable_suspend_key: bool
+
+    /// `Integration.Waila.enable`.
+    pub waila_enable: bool
+    /// `Integration.Waila.stackRemainder`.
+    pub waila_stack_remainder: bool
+    /// `Integration.Waila.respectQuantifyKey`.
+    pub waila_respect_quantify: bool
+
+    /// Client `General.invertShift` (default `false`).
+    pub client_invert_shift: bool
+    /// Client `General.invertClick` (default `false`).
+    pub client_invert_click: bool
+    /// Client `Render.labelRenderDistance` (default `20.0`).
+    pub label_render_distance: f64
+    /// Client `Render.quantityRenderDistance` (default `10.0`).
+    pub quantity_render_distance: f64
+    /// Client `Render.quantityFadeDistance` (default `20.0`).
+    pub quantity_fade_distance: f64
+    /// Client `Render.FramedDrawers.renderTranslucentMaterials` (default `true`).
+    pub render_translucent_materials: bool
+}
+
+priv fn cfg_default_conv_tags() -> Vec<u64> {
+    let types: [str; 3] = ["c:storage_blocks/", "c:ingots/", "c:nuggets/"]
+    let mats: [str; 13] = [
+        "aluminum", "constantan", "steel", "uranium", "invar", "tin", "lead",
+        "silver", "platinum", "nickel", "osmium", "bronze", "electrum",
+    ]
+    let out: Vec<u64> = Vec.with_capacity<u64>(39u64)
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let mi: u64 = 0u64
+        while mi < 13u64 {
+            let s: str = types[ti].clone()
+            s.push(mats[mi])
+            out.push(content.id_hash_full(s))
+            mi += 1u64
+        }
+        ti += 1u64
+    }
+    out
+}
+
+/// Returns `SdConfig` initialized with exact upstream `26.3.0.2` defaults.
+pub fn SdConfig.defaults() -> SdConfig {
+    let rules: Vec<CompRule> = Vec.with_capacity<CompRule>(4u64)
+    rules.push(CompRule {
+        upper: content.id_hash_full("minecraft:clay"),
+        lower: content.id_hash_full("minecraft:clay_ball"),
+        conv_rate: 4u32,
+    })
+    let deny: Set<u64> = Set.new<u64>()
+    let _ = deny.insert(content.id_hash_full("storagedrawers:creative_vending_upgrade"))
+    SdConfig {
+        debug_trace: false,
+        enable_ui: true,
+        log_startup_activity: true,
+        config_version: 2u32,
+        base_stack_storage: 1i32,
+        units_full_1: 32i32,
+        units_full_2: 16i32,
+        units_full_4: 8i32,
+        units_full_comp: 32i32,
+        units_half_1: 16i32,
+        units_half_2: 8i32,
+        units_half_4: 4i32,
+        units_half_comp: 16i32,
+        compacting_enabled: true,
+        enable_extra_comp_rules: true,
+        comp_rules: move rules,
+        filled_heavy: false,
+        filled_can_store_in_drawers: false,
+        filled_can_store_in_containers: false,
+        detached_enable: true,
+        detached_heavy: false,
+        detached_force_max_cap: false,
+        detached_can_store_in_containers: false,
+        framed_enable: true,
+        framed_enforce_solid: true,
+        framed_enforce_opaque: false,
+        material_deny: Set.new<u64>(),
+        store_deny: move deny,
+        drop_mode: .Keep,
+        drop_stack_limit: 32u32,
+        controller_range: 50i32,
+        storage_enabled: [true, true, true, true, true, true, true],
+        storage_mult: [2i32, 4i32, 8i32, 16i32, 64i32, 256i32, 2048i32],
+        enable_balance: true,
+        enable_conversion: true,
+        enable_creative_storage: true,
+        enable_creative_vending: true,
+        enable_fill_level: true,
+        enable_illumination: true,
+        illumination_level: 13u8,
+        min_illumination_level: 1u8,
+        enable_hopper: true,
+        enable_one_stack: true,
+        enable_portability: true,
+        enable_redstone: true,
+        enable_redstone_min: true,
+        enable_redstone_max: true,
+        redstone_analog_output: true,
+        enable_remote: true,
+        enable_remote_group: true,
+        remote_max_range: 0i32,
+        remote_max_group_range: 0i32,
+        enable_void: true,
+        magnet_additive: true,
+        magnet_max_range: [24i32, 8i32, 0i32],
+        magnet_tiers: [
+            MagnetTierCfg { enabled: true, horz: 1i32, up: 1i32, down: 0i32, active_speed: 20u32, idle_speed: 20u32 },
+            MagnetTierCfg { enabled: true, horz: 4i32, up: 2i32, down: 0i32, active_speed: 10u32, idle_speed: 20u32 },
+            MagnetTierCfg { enabled: true, horz: 8i32, up: 3i32, down: 0i32, active_speed: 5u32, idle_speed: 20u32 },
+        ],
+        conv_tag_allow: cfg_default_conv_tags(),
+        conv_tag_deny: Set.new<u64>(),
+        conv_equiv_groups: Vec.new<Vec<u64>>(),
+        enable_drawer_key: true,
+        enable_quantify_key: true,
+        quantify_show_default: false,
+        enable_concealment_key: true,
+        enable_personal_key: true,
+        enable_priority_key: true,
+        enable_suspend_key: true,
+        waila_enable: true,
+        waila_stack_remainder: true,
+        waila_respect_quantify: false,
+        client_invert_shift: false,
+        client_invert_click: false,
+        label_render_distance: 20.0f64,
+        quantity_render_distance: 10.0f64,
+        quantity_fade_distance: 20.0f64,
+        render_translucent_materials: true,
+    }
+}
+
+/// Returns base storage units per slot for a drawer `BlockSpec`.
+@budget(max_heap_allocs: 0)
+pub fn SdConfig.units_for_block(cfg: SdConfig, sp: BlockSpec) -> i32 {
+    if sp.kind == .CompactingDrawer {
+        return if sp.half { cfg.units_half_comp } else { cfg.units_full_comp }
+    }
+    if sp.half {
+        match sp.slots {
+            1u8 => cfg.units_half_1,
+            2u8 => cfg.units_half_2,
+            _ => cfg.units_half_4,
+        }
+    } else {
+        match sp.slots {
+            1u8 => cfg.units_full_1,
+            2u8 => cfg.units_full_2,
+            _ => cfg.units_full_4,
+        }
+    }
+}
+
+/// Returns the configured storage multiplier for tier level `0..=7` (`0` -> `1`).
+@budget(max_heap_allocs: 0)
+pub fn SdConfig.storage_level_mult(cfg: SdConfig, level: u8) -> i64 {
+    if level == 0u8 || level > 7u8 {
+        return 1i64
+    }
+    let m: i32 = cfg.storage_mult[(level - 1u8).to_u64()]
+    if m < 1i32 { 1i64 } else { m.to_i64() }
+}
+
+/// Returns `true` when `u` is enabled in `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn SdConfig.is_upgrade_enabled(cfg: SdConfig, u: UpgradeKind) -> bool {
+    let sl: u8 = upgrade_storage_level(u)
+    if sl > 0u8 {
+        return cfg.storage_enabled[(sl - 1u8).to_u64()]
+    }
+    let ml: u8 = upgrade_magnet_level(u)
+    if ml > 0u8 {
+        return cfg.magnet_tiers[(ml - 1u8).to_u64()].enabled
+    }
+    match u {
+        .None => false,
+        .OneStack => cfg.enable_one_stack,
+        .Void => cfg.enable_void,
+        .CreativeStorage => cfg.enable_creative_storage,
+        .CreativeVending => cfg.enable_creative_vending,
+        .Conversion => cfg.enable_conversion,
+        .RedstoneCombined => cfg.enable_redstone,
+        .RedstoneMin => cfg.enable_redstone && cfg.enable_redstone_min,
+        .RedstoneMax => cfg.enable_redstone && cfg.enable_redstone_max,
+        .Illumination => cfg.enable_illumination,
+        .FillLevel => cfg.enable_fill_level,
+        .BalanceFill => cfg.enable_balance,
+        .Portability => cfg.enable_portability,
+        .Hopper => cfg.enable_hopper,
+        .Remote => cfg.enable_remote,
+        .RemoteBound => cfg.enable_remote,
+        .RemoteGroup => cfg.enable_remote && cfg.enable_remote_group,
+        .RemoteGroupBound => cfg.enable_remote && cfg.enable_remote_group,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `k` is enabled in `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn SdConfig.is_key_enabled(cfg: SdConfig, k: KeyKind) -> bool {
+    match k {
+        .None => false,
+        .Drawer => cfg.enable_drawer_key,
+        .Quantify => cfg.enable_quantify_key,
+        .Shroud => cfg.enable_concealment_key,
+        .Personal => cfg.enable_personal_key,
+        .PersonalCofh => cfg.enable_personal_key,
+        .PersonalFtb => cfg.enable_personal_key,
+        .PersonalUnlock => cfg.enable_personal_key,
+        .Suspend => cfg.enable_suspend_key,
+        .Priority0 => cfg.enable_priority_key,
+        .PriorityP1 => cfg.enable_priority_key,
+        .PriorityP2 => cfg.enable_priority_key,
+        .PriorityN1 => cfg.enable_priority_key,
+        .PriorityN2 => cfg.enable_priority_key,
+        .Puller => cfg.detached_enable,
+    }
+}
+
+/// Returns `true` when either filled or detached drawers apply the heavy debuff.
+@budget(max_heap_allocs: 0)
+pub fn SdConfig.any_heavy_drawers(cfg: SdConfig) -> bool {
+    cfg.filled_heavy || cfg.detached_heavy
+}
+
+/// Parses a single `"<upper>, <lower>, <rate>"` compacting rule string.
+pub fn parse_comp_rule(raw: str) -> Option<CompRule> {
+    let parts: Vec<str> = raw.split(",")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let up_s: str = parts[0u64].trim()
+    let lo_s: str = parts[1u64].trim()
+    let rt_s: str = parts[2u64].trim()
+    if up_s.is_empty() || lo_s.is_empty() || rt_s.is_empty() {
+        return .None
+    }
+    let rate: u64 = try { std.num.parse_u64(rt_s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if rate < 2u64 || rate > 64u64 {
+        return .None
+    }
+    let uh: u64 = content.canonical_parse_hash(up_s)
+    let lh: u64 = content.canonical_parse_hash(lo_s)
+    if uh == 0u64 || lh == 0u64 || uh == lh {
+        return .None
+    }
+    .Some(CompRule { upper: uh, lower: lh, conv_rate: rate.to_u32() })
+}
+
+priv fn cfg_i32(key: str, fallback: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let v: u64 = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    let iv: i32 = if v > hi.to_u64() { hi } else { v.to_i32() }
+    if iv < lo { lo } else { iv }
+}
+
+priv fn cfg_f64(key: str, fallback: f64, lo: f64, hi: f64) -> f64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let v: f64 = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return fallback,
+    }
+    if !std.f64.is_finite(v) { return fallback }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Loads `SdConfig` overrides from `marrow.Save` using `storagedrawers.*` keys.
+pub fn SdConfig.load_from_save() -> SdConfig needs { marrow.Save } {
+    let c: SdConfig = SdConfig.defaults()
+    c.debug_trace = marrow.cfg_bool("storagedrawers.debug_trace", c.debug_trace)
+    c.enable_ui = marrow.cfg_bool("storagedrawers.enable_ui", c.enable_ui)
+    c.log_startup_activity = marrow.cfg_bool("storagedrawers.log_startup_activity", c.log_startup_activity)
+    c.base_stack_storage = cfg_i32("storagedrawers.base_stack_storage", c.base_stack_storage, 1i32, 1024i32)
+    c.units_full_1 = cfg_i32("storagedrawers.units_full_1x1", c.units_full_1, 1i32, 65536i32)
+    c.units_full_2 = cfg_i32("storagedrawers.units_full_1x2", c.units_full_2, 1i32, 65536i32)
+    c.units_full_4 = cfg_i32("storagedrawers.units_full_2x2", c.units_full_4, 1i32, 65536i32)
+    c.units_full_comp = cfg_i32("storagedrawers.units_full_compacting", c.units_full_comp, 1i32, 65536i32)
+    c.units_half_1 = cfg_i32("storagedrawers.units_half_1x1", c.units_half_1, 1i32, 65536i32)
+    c.units_half_2 = cfg_i32("storagedrawers.units_half_1x2", c.units_half_2, 1i32, 65536i32)
+    c.units_half_4 = cfg_i32("storagedrawers.units_half_2x2", c.units_half_4, 1i32, 65536i32)
+    c.units_half_comp = cfg_i32("storagedrawers.units_half_compacting", c.units_half_comp, 1i32, 65536i32)
+    c.compacting_enabled = marrow.cfg_bool("storagedrawers.compacting_enabled", c.compacting_enabled)
+    c.enable_extra_comp_rules = marrow.cfg_bool("storagedrawers.enable_extra_compacting_rules", c.enable_extra_comp_rules)
+    c.filled_heavy = marrow.cfg_bool("storagedrawers.filled_heavy_drawers", c.filled_heavy)
+    c.filled_can_store_in_drawers = marrow.cfg_bool("storagedrawers.filled_can_store_in_drawers", c.filled_can_store_in_drawers)
+    c.filled_can_store_in_containers = marrow.cfg_bool("storagedrawers.filled_can_store_in_containers", c.filled_can_store_in_containers)
+    c.detached_enable = marrow.cfg_bool("storagedrawers.detached_enable", c.detached_enable)
+    c.detached_heavy = marrow.cfg_bool("storagedrawers.detached_heavy_drawers", c.detached_heavy)
+    c.detached_force_max_cap = marrow.cfg_bool("storagedrawers.detached_force_max_capacity_check", c.detached_force_max_cap)
+    c.detached_can_store_in_containers = marrow.cfg_bool("storagedrawers.detached_can_store_in_containers", c.detached_can_store_in_containers)
+    c.framed_enable = marrow.cfg_bool("storagedrawers.framed_enable", c.framed_enable)
+    c.framed_enforce_solid = marrow.cfg_bool("storagedrawers.framed_enforce_solid", c.framed_enforce_solid)
+    c.framed_enforce_opaque = marrow.cfg_bool("storagedrawers.framed_enforce_opaque", c.framed_enforce_opaque)
+    let dm: str = marrow.Save.cfg_get("storagedrawers.drop_mode", "KEEP").trim()
+    if dm == "DROP" || dm == "drop" {
+        c.drop_mode = .Drop
+    } else if dm == "VOID" || dm == "void" {
+        c.drop_mode = .Void
+    } else {
+        c.drop_mode = .Keep
+    }
+    c.drop_stack_limit = cfg_i32("storagedrawers.drop_stack_limit", 32i32, 0i32, 4096i32).to_u32()
+    c.controller_range = cfg_i32("storagedrawers.controller_range", c.controller_range, 1i32, 128i32)
+    c.storage_mult[0u64] = cfg_i32("storagedrawers.mult_obsidian", 2i32, 1i32, 1_000_000i32)
+    c.storage_mult[1u64] = cfg_i32("storagedrawers.mult_copper", 4i32, 1i32, 1_000_000i32)
+    c.storage_mult[2u64] = cfg_i32("storagedrawers.mult_iron", 8i32, 1i32, 1_000_000i32)
+    c.storage_mult[3u64] = cfg_i32("storagedrawers.mult_gold", 16i32, 1i32, 1_000_000i32)
+    c.storage_mult[4u64] = cfg_i32("storagedrawers.mult_emerald", 64i32, 1i32, 1_000_000i32)
+    c.storage_mult[5u64] = cfg_i32("storagedrawers.mult_diamond", 256i32, 1i32, 1_000_000i32)
+    c.storage_mult[6u64] = cfg_i32("storagedrawers.mult_netherite", 2048i32, 1i32, 1_000_000i32)
+    c.enable_balance = marrow.cfg_bool("storagedrawers.enable_balance_upgrade", c.enable_balance)
+    c.enable_conversion = marrow.cfg_bool("storagedrawers.enable_conversion_upgrade", c.enable_conversion)
+    c.enable_creative_storage = marrow.cfg_bool("storagedrawers.enable_creative_storage_upgrade", c.enable_creative_storage)
+    c.enable_creative_vending = marrow.cfg_bool("storagedrawers.enable_creative_vending_upgrade", c.enable_creative_vending)
+    c.enable_fill_level = marrow.cfg_bool("storagedrawers.enable_fill_level_upgrade", c.enable_fill_level)
+    c.enable_illumination = marrow.cfg_bool("storagedrawers.enable_illumination_upgrade", c.enable_illumination)
+    c.illumination_level = cfg_i32("storagedrawers.illumination_level", 13i32, 0i32, 15i32).to_u8()
+    c.min_illumination_level = cfg_i32("storagedrawers.min_illumination_level", 1i32, 0i32, 15i32).to_u8()
+    c.enable_hopper = marrow.cfg_bool("storagedrawers.enable_hopper_upgrade", c.enable_hopper)
+    c.enable_one_stack = marrow.cfg_bool("storagedrawers.enable_one_stack_upgrade", c.enable_one_stack)
+    c.enable_portability = marrow.cfg_bool("storagedrawers.enable_portability_upgrade", c.enable_portability)
+    c.enable_redstone = marrow.cfg_bool("storagedrawers.enable_redstone_upgrade", c.enable_redstone)
+    c.enable_redstone_min = marrow.cfg_bool("storagedrawers.enable_min_redstone_upgrade", c.enable_redstone_min)
+    c.enable_redstone_max = marrow.cfg_bool("storagedrawers.enable_max_redstone_upgrade", c.enable_redstone_max)
+    c.redstone_analog_output = marrow.cfg_bool("storagedrawers.redstone_analog_output", c.redstone_analog_output)
+    c.enable_remote = marrow.cfg_bool("storagedrawers.enable_remote_upgrade", c.enable_remote)
+    c.enable_remote_group = marrow.cfg_bool("storagedrawers.enable_remote_group_upgrade", c.enable_remote_group)
+    c.remote_max_range = cfg_i32("storagedrawers.remote_max_range", 0i32, 0i32, 128i32)
+    c.remote_max_group_range = cfg_i32("storagedrawers.remote_max_group_range", 0i32, 0i32, 128i32)
+    c.enable_void = marrow.cfg_bool("storagedrawers.enable_void_upgrade", c.enable_void)
+    c.magnet_additive = marrow.cfg_bool("storagedrawers.magnet_additive_range", c.magnet_additive)
+    c.enable_drawer_key = marrow.cfg_bool("storagedrawers.enable_drawer_key", c.enable_drawer_key)
+    c.enable_quantify_key = marrow.cfg_bool("storagedrawers.enable_quantify_key", c.enable_quantify_key)
+    c.quantify_show_default = marrow.cfg_bool("storagedrawers.quantify_show_default", c.quantify_show_default)
+    c.enable_concealment_key = marrow.cfg_bool("storagedrawers.enable_concealment_key", c.enable_concealment_key)
+    c.enable_personal_key = marrow.cfg_bool("storagedrawers.enable_personal_key", c.enable_personal_key)
+    c.enable_priority_key = marrow.cfg_bool("storagedrawers.enable_priority_key", c.enable_priority_key)
+    c.enable_suspend_key = marrow.cfg_bool("storagedrawers.enable_suspend_key", c.enable_suspend_key)
+    c.client_invert_shift = marrow.cfg_bool("storagedrawers.invert_shift", c.client_invert_shift)
+    c.client_invert_click = marrow.cfg_bool("storagedrawers.invert_click", c.client_invert_click)
+    c.label_render_distance = cfg_f64("storagedrawers.label_render_distance", 20.0f64, 0.0f64, 256.0f64)
+    c.quantity_render_distance = cfg_f64("storagedrawers.quantity_render_distance", 10.0f64, 0.0f64, 256.0f64)
+    c.quantity_fade_distance = cfg_f64("storagedrawers.quantity_fade_distance", 20.0f64, 0.0f64, 256.0f64)
+    c.render_translucent_materials = marrow.cfg_bool("storagedrawers.render_translucent_materials", c.render_translucent_materials)
+
+    let extra_rules: str = marrow.Save.cfg_get("storagedrawers.compacting_rules", "")
+    if !extra_rules.trim().is_empty() {
+        c.comp_rules.clear()
+        let lines: Vec<str> = extra_rules.split(";")
+        let i: u64 = 0u64
+        while i < lines.len() && i < 256u64 {
+            if parse_comp_rule(lines[i]) is .Some(r) {
+                c.comp_rules.push(r)
+            }
+            i += 1u64
+        }
+    }
+    let deny_raw: str = marrow.Save.cfg_get("storagedrawers.store_deny_list", "")
+    if !deny_raw.trim().is_empty() {
+        let items: Vec<str> = deny_raw.split(",")
+        let i: u64 = 0u64
+        while i < items.len() && i < 512u64 {
+            let t: str = items[i].trim()
+            if !t.is_empty() {
+                let _ = c.store_deny.insert(content.canonical_parse_hash(t))
+            }
+            i += 1u64
+        }
+    }
+    let mat_deny_raw: str = marrow.Save.cfg_get("storagedrawers.material_deny_list", "")
+    if !mat_deny_raw.trim().is_empty() {
+        let items: Vec<str> = mat_deny_raw.split(",")
+        let i: u64 = 0u64
+        while i < items.len() && i < 512u64 {
+            let t: str = items[i].trim()
+            if !t.is_empty() {
+                let _ = c.material_deny.insert(content.canonical_parse_hash(t))
+            }
+            i += 1u64
+        }
+    }
+    c
+}

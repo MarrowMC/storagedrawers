@@ -1,0 +1,534 @@
+namespace storagedrawers
+
+// Dynamic 2-way 2x2 / 3x3 compacting tier registry backed by `MRC2` v2 recipe
+// graphs (both `ui.vanilla_recipes_mrc2_hex` and `SECT_RECIPE_GRAPH`) plus
+// configured explicit rules, and a `VCAT` v1 item metadata catalog (`max_stack`,
+// registry ID string, display name, namespace hash).
+
+/// Result of resolving one compacting step (up or down).
+@derive(Copy, Eq)
+pub struct CompStep {
+    /// Canonical `xxh64` of the matched item.
+    pub item: u64
+    /// Conversion factor (`4` or `9` for recipes, `2..=64` for explicit rules).
+    pub rate: u32
+}
+
+/// Resolved 1..=3 tier chain for a compacting drawer (index 0 = highest tier).
+@derive(Copy, Eq)
+pub struct CompChain {
+    /// Number of populated tiers (`1..=3`).
+    pub open_slots: u8
+    /// Canonical item `xxh64` per tier (`0` for unused tiers).
+    pub items: [u64; 3]
+    /// Max stack size per tier (`1..=99`, default `64`).
+    pub max_stacks: [u16; 3]
+    /// Base-unit conversion rate per tier (e.g. `[81, 9, 1]`, `[9, 1, 0]`, `[1, 0, 0]`).
+    pub conv_rate: [u32; 3]
+    /// Which slot (`0..open_slots`) matches the initially inserted seed item.
+    pub seed_slot: u8
+}
+
+/// Cached item metadata decoded from `VCAT` v1.
+pub struct ItemCatalog {
+    /// Map from item `xxh64` to `max_stack` (`1..=255`).
+    pub max_stack: Map<u64, u16>
+    /// Map from item `xxh64` to namespace `xxh64` (for same-mod tie-breaking).
+    pub ns_hash: Map<u64, u64>
+    /// Map from item `xxh64` to full `"ns:path"` string.
+    pub id_str: Map<u64, str>
+    /// Map from item `xxh64` to localized display name.
+    pub display_name: Map<u64, str>
+    /// Map from folded `id28` to full `xxh64`.
+    pub by_id28: Map<u32, u64>
+    /// Last ingested `VCAT` hex string length + hash for change detection.
+    pub last_vcat_len: u64
+    /// Last ingested `VCAT` digest.
+    pub last_vcat_hash: u64
+}
+
+/// Creates an empty `ItemCatalog`.
+pub fn ItemCatalog.new() -> ItemCatalog {
+    ItemCatalog {
+        max_stack: Map.new<u64, u16>(),
+        ns_hash: Map.new<u64, u64>(),
+        id_str: Map.new<u64, str>(),
+        display_name: Map.new<u64, str>(),
+        by_id28: Map.new<u32, u64>(),
+        last_vcat_len: 0u64,
+        last_vcat_hash: 0u64,
+    }
+}
+
+/// Returns the known `max_stack` for `item_hash`, defaulting to `64` (or `1` for
+/// known unstackable mod items).
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.max_stack_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> u16 {
+    if item_hash == 0u64 {
+        return 64u16
+    }
+    if ids.find_item(item_hash) is .Some(ii) {
+        return standalone_item_spec(ii).max_stack
+    }
+    match ic.max_stack.lookup(item_hash) {
+        .Some(ms) => if ms == 0u16 { 64u16 } else { ms },
+        .None => 64u16,
+    }
+}
+
+/// Returns the full `"ns:path"` identifier for `item_hash` when known.
+pub fn ItemCatalog.id_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    if ids.mod_id_str(item_hash) is .Some(s) {
+        return s
+    }
+    match ic.id_str.lookup(item_hash) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Returns a human-readable display name for `item_hash` when known.
+pub fn ItemCatalog.name_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    match ic.display_name.lookup(item_hash) {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {}
+    }
+    ic.id_of(ids, item_hash)
+}
+
+/// Decodes a hex string into raw bytes via `prim.decode_hex_bytes`, failing closed
+/// on empty input, odd length, invalid characters, or lengths exceeding `max_out_bytes`.
+pub fn decode_hex_bounded(hex: str, max_out_bytes: u64) -> Option<Vec<u8>> {
+    let n: u64 = hex.len()
+    if n == 0u64 || (n & 1u64) != 0u64 || (n / 2u64) > max_out_bytes {
+        return .None
+    }
+    prim.decode_hex_bytes(hex)
+}
+
+priv const CMP_VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const CMP_VCAT_HDR: u64 = 16u64
+priv const CMP_VCAT_ENTRY: u64 = 20u64
+priv const CMP_MAX_VCAT_ENTRIES: u32 = 131_072u32
+
+/// Parses raw `VCAT` v1 bytes into `ic`. Returns the number of item entries loaded,
+/// or `0` on malformed input (fail-closed, zero traps).
+pub fn ItemCatalog.load_vcat(mut ic: ItemCatalog, raw: [u8]) -> u32 {
+    let n: u64 = raw.len()
+    if n < CMP_VCAT_HDR {
+        return 0u32
+    }
+    if wire.get_u32_le(raw, 0u64) != CMP_VCAT_MAGIC || raw[4u64] != 1u8 {
+        return 0u32
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let total: u32 = wire.get_u32_le(raw, 12u64)
+    if count > CMP_MAX_VCAT_ENTRIES || total.to_u64() > n {
+        return 0u32
+    }
+    let limit: u64 = total.to_u64()
+    let pos: u64 = CMP_VCAT_HDR
+    let loaded: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        if limit - pos < CMP_VCAT_ENTRY {
+            break
+        }
+        let kind: u8 = raw[pos]
+        let ms: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let nm_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tb_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let hash: u64 = wire.get_u64_le(raw, pos + 12u64)
+        let s0: u64 = pos + CMP_VCAT_ENTRY
+        if id_len > limit - s0 || nm_len > limit - (s0 + id_len) || tb_len > limit - (s0 + id_len + nm_len) {
+            break
+        }
+        if kind == 0u8 && hash != 0u64 && id_len > 0u64 {
+            let id_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(raw[s0..(s0 + id_len)])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if id_opt is .Some(id_s) {
+                let clamp_ms: u16 = if ms == 0u8 { 64u16 } else { ms.to_u16() }
+                ic.max_stack.insert(hash, clamp_ms)
+                ic.by_id28.insert(content.canonical_fold_id28(hash), hash)
+                let colon: Option<u64> = try { .Some(id_s.find(":")?) } catch { NotFound { .. } => .None }
+                if colon is .Some(ci) {
+                    let ns_part: str = id_s[0u64..ci].clone()
+                    ic.ns_hash.insert(hash, marrow.channel_hash(ns_part))
+                }
+                ic.id_str.insert(hash, move id_s)
+                if nm_len > 0u64 {
+                    let nm_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(raw[(s0 + id_len)..(s0 + id_len + nm_len)])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if nm_opt is .Some(nm_s) {
+                        ic.display_name.insert(hash, move nm_s)
+                    }
+                }
+                loaded += 1u32
+            }
+        }
+        pos = s0 + id_len + nm_len + tb_len
+        i += 1u32
+    }
+    loaded
+}
+
+/// Candidate forward (compress) or reverse (decompress) crafting relation.
+@derive(Copy, Eq)
+priv struct CmpEdge {
+    pub upper: u64
+    pub lower: u64
+    pub rate: u32
+}
+
+/// Two-way verified compacting tier registry.
+pub struct CompTierRegistry {
+    /// Explicit config-supplied rules (checked first when `enable_extra_comp_rules`).
+    pub explicit_rules: Vec<CompRule>
+    /// Verified two-way 2x2 (`4`) and 3x3 (`9`) crafting pairs (deduplicated).
+    pub recipe_rules: Vec<CompRule>
+    /// Forward (compress) candidates collected before cross-checking inverses.
+    priv fwd: Vec<CmpEdge>
+    /// Reverse (decompress) candidates collected before cross-checking inverses.
+    priv rev: Vec<CmpEdge>
+    /// Last ingested `MRC2` hex length for change detection.
+    pub last_mrc2_len: u64
+    /// Last ingested `MRC2` hex digest.
+    pub last_mrc2_hash: u64
+}
+
+/// Creates a `CompTierRegistry` seeded with `cfg.comp_rules`.
+pub fn CompTierRegistry.new(cfg: SdConfig) -> CompTierRegistry {
+    let r: CompTierRegistry = CompTierRegistry {
+        explicit_rules: Vec.new<CompRule>(),
+        recipe_rules: Vec.new<CompRule>(),
+        fwd: Vec.new<CmpEdge>(),
+        rev: Vec.new<CmpEdge>(),
+        last_mrc2_len: 0u64,
+        last_mrc2_hash: 0u64,
+    }
+    r.set_explicit_rules(cfg)
+    r
+}
+
+/// Replaces explicit config rules from `cfg`.
+pub fn CompTierRegistry.set_explicit_rules(mut r: CompTierRegistry, cfg: SdConfig) {
+    r.explicit_rules.clear()
+    if !cfg.enable_extra_comp_rules {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cfg.comp_rules.len() {
+        r.explicit_rules.push(cfg.comp_rules[i])
+        i += 1u64
+    }
+}
+
+/// Adds a verified compacting rule directly (used by tests and custom registration).
+pub fn CompTierRegistry.add_rule(mut r: CompTierRegistry, upper: u64, lower: u64, rate: u32) {
+    if upper == 0u64 || lower == 0u64 || upper == lower || rate < 2u32 || rate > 64u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < r.recipe_rules.len() {
+        let e: CompRule = r.recipe_rules[i]
+        if e.upper == upper && e.lower == lower && e.conv_rate == rate {
+            return
+        }
+        i += 1u64
+    }
+    r.recipe_rules.push(CompRule { upper: upper, lower: lower, conv_rate: rate })
+}
+
+/// Clears all recipe-derived rules and staging edges before reloading `MRC2`.
+pub fn CompTierRegistry.clear_recipes(mut r: CompTierRegistry) {
+    r.recipe_rules.clear()
+    r.fwd.clear()
+    r.rev.clear()
+}
+
+/// Scans one `MRC2` v2 buffer (signed or compact) for homogeneous 2x2 (`4`) and
+/// 3x3 (`9`) crafting recipes (`out.count == 1`) and 1-input decompress recipes
+/// (`out.count == 4` or `9`), then rebuilds verified two-way `recipe_rules`.
+/// Rejects one-way, tag-ambiguous, remainder-producing, and non-unit-output recipes
+/// so compacting drawers can never create a dupe loop.
+pub fn CompTierRegistry.ingest_mrc2(mut r: CompTierRegistry, raw: [u8]) -> u32 {
+    let .Ok(view) = craft.MrcpView.open_any(raw) else {
+        return 0u32
+    }
+    let rc: u32 = view.recipe_count()
+    let ri: u32 = 0u32
+    while ri < rc {
+        if view.recipe_at(raw, ri) is .Some(rec) {
+            cmp_inspect_recipe(mut r, view, raw, ri, rec)
+        }
+        ri += 1u32
+    }
+    cmp_rebuild_verified(mut r)
+    r.recipe_rules.len().to_u32()
+}
+
+priv fn cmp_inspect_recipe(
+    mut r: CompTierRegistry,
+    view: craft.MrcpView,
+    raw: [u8],
+    rec_idx: u32,
+    rec: craft.MrcpRecipe,
+) {
+    if rec.recipe_type != craft.MRCP_TYPE_SHAPED && rec.recipe_type != craft.MRCP_TYPE_SHAPELESS {
+        return
+    }
+    if rec.out_len != 1u16 {
+        return
+    }
+    let .Some(out) = view.output_at(raw, rec.out_off) else {
+        return
+    }
+    if out.key == 0u64 || out.chance_bps != 10000u16 {
+        return
+    }
+    // Collect distinct non-empty slot ingredients. Reject tags/reusable/remainders/meta-locked.
+    let in_n: u32 = rec.in_len.to_u32()
+    if in_n == 0u32 || in_n > 64u32 {
+        return
+    }
+    // Fast case 1: 1-input decompress recipe -> 4 or 9 of `out.key`.
+    if (out.count == 4i64 || out.count == 9i64) && in_n == 1u32 {
+        let .Some(ing) = view.ingredient_at(raw, rec.in_off) else { return }
+        if !ing.is_tag && !ing.reusable && !ing.match_meta && ing.remaining_item == 0u64
+            && ing.count == 1i64 && ing.key_or_tag != 0u64 && ing.key_or_tag != out.key
+        {
+            r.rev.push(CmpEdge { upper: ing.key_or_tag, lower: out.key, rate: out.count.to_u32() })
+        }
+        return
+    }
+    // Fast case 2: 4- or 9-input homogeneous compress recipe -> 1 of `out.key`.
+    if out.count != 1i64 {
+        return
+    }
+    if in_n != 4u32 && in_n != 9u32 && in_n != 1u32 {
+        return
+    }
+    let first_key: u64 = 0u64
+    let total_cnt: i64 = 0i64
+    let k: u32 = 0u32
+    while k < in_n {
+        let .Some(ing) = view.ingredient_at(raw, rec.in_off + k) else { return }
+        if ing.is_tag || ing.reusable || ing.match_meta || ing.remaining_item != 0u64 {
+            return
+        }
+        if ing.key_or_tag == 0u64 || ing.count <= 0i64 || ing.count > 9i64 {
+            return
+        }
+        if first_key == 0u64 {
+            first_key = ing.key_or_tag
+        } else if ing.key_or_tag != first_key {
+            return
+        }
+        total_cnt += ing.count
+        k += 1u32
+    }
+    if (total_cnt == 4i64 || total_cnt == 9i64) && first_key != out.key {
+        // For shaped 4-input recipes with a pattern, require an exact 2x2 grid (not a 3x3 cross).
+        if rec.recipe_type == craft.MRCP_TYPE_SHAPED && total_cnt == 4i64 {
+            if view.recipe_pattern(raw, rec_idx) is .Some(p) {
+                if p.grid_w != 2u8 || p.grid_h != 2u8 {
+                    return
+                }
+            }
+        }
+        r.fwd.push(CmpEdge { upper: out.key, lower: first_key, rate: total_cnt.to_u32() })
+    }
+}
+
+priv fn cmp_rebuild_verified(mut r: CompTierRegistry) {
+    r.recipe_rules.clear()
+    let fi: u64 = 0u64
+    while fi < r.fwd.len() {
+        let f: CmpEdge = r.fwd[fi]
+        let matched: bool = false
+        let ri: u64 = 0u64
+        while ri < r.rev.len() {
+            let rv: CmpEdge = r.rev[ri]
+            if rv.upper == f.upper && rv.lower == f.lower && rv.rate == f.rate {
+                matched = true
+                break
+            }
+            ri += 1u64
+        }
+        if matched {
+            r.add_rule(f.upper, f.lower, f.rate)
+        }
+        fi += 1u64
+    }
+}
+
+priv fn cmp_same_ns(ic: ItemCatalog, a: u64, b: u64) -> bool {
+    let .Some(na) = ic.ns_hash.lookup(a) else { return false }
+    let .Some(nb) = ic.ns_hash.lookup(b) else { return false }
+    na == nb
+}
+
+/// Finds the higher (more compressed) tier for `item`, preferring explicit rules,
+/// then 3x3 (`9`) over 2x2 (`4`), then same-namespace candidates.
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.find_higher(r: CompTierRegistry, ic: ItemCatalog, item: u64) -> Option<CompStep> {
+    if item == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < r.explicit_rules.len() {
+        let e: CompRule = r.explicit_rules[i]
+        if e.lower == item {
+            return .Some(CompStep { item: e.upper, rate: e.conv_rate })
+        }
+        i += 1u64
+    }
+    // Prefer 3x3 (9) over 2x2 (4), matching upstream CompactingHelper.findHigherTier.
+    let best: Option<CompStep> = .None
+    let best_same_ns: bool = false
+    let best_rate: u32 = 0u32
+    let j: u64 = 0u64
+    while j < r.recipe_rules.len() {
+        let e: CompRule = r.recipe_rules[j]
+        if e.lower == item {
+            let same: bool = cmp_same_ns(ic, item, e.upper)
+            let better: bool = match best {
+                .None => true,
+                .Some(_) => e.conv_rate > best_rate || (e.conv_rate == best_rate && same && !best_same_ns),
+            }
+            if better {
+                best = .Some(CompStep { item: e.upper, rate: e.conv_rate })
+                best_same_ns = same
+                best_rate = e.conv_rate
+            }
+        }
+        j += 1u64
+    }
+    best
+}
+
+/// Finds the lower (less compressed) tier for `item`, preferring explicit rules,
+/// then same-namespace candidates.
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.find_lower(r: CompTierRegistry, ic: ItemCatalog, item: u64) -> Option<CompStep> {
+    if item == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < r.explicit_rules.len() {
+        let e: CompRule = r.explicit_rules[i]
+        if e.upper == item {
+            return .Some(CompStep { item: e.lower, rate: e.conv_rate })
+        }
+        i += 1u64
+    }
+    let best: Option<CompStep> = .None
+    let best_same_ns: bool = false
+    let j: u64 = 0u64
+    while j < r.recipe_rules.len() {
+        let e: CompRule = r.recipe_rules[j]
+        if e.upper == item {
+            let same: bool = cmp_same_ns(ic, item, e.lower)
+            if best.is_none() || (same && !best_same_ns) {
+                best = .Some(CompStep { item: e.lower, rate: e.conv_rate })
+                best_same_ns = same
+            }
+        }
+        j += 1u64
+    }
+    best
+}
+
+/// Resolves a `1..=tier_count` (`2` or `3`) compacting chain around `seed_item`.
+/// Only plain items (`meta_id == 0`) expand into multi-tier chains so enchanted or
+/// renamed items can never strip/duplicate components across tiers.
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.resolve_chain(
+    r: CompTierRegistry,
+    ic: ItemCatalog,
+    ids: IdCatalog,
+    seed_item: u64,
+    seed_meta: u32,
+    seed_max_stack: u16,
+    tier_count: u8,
+    compacting_enabled: bool,
+) -> CompChain {
+    let max_t: u8 = if tier_count >= 3u8 { 3u8 } else { 2u8 }
+    let ms0: u16 = if seed_max_stack == 0u16 { ic.max_stack_of(ids, seed_item) } else { seed_max_stack }
+    if !compacting_enabled || seed_meta != 0u32 || seed_item == 0u64 {
+        return CompChain {
+            open_slots: 1u8,
+            items: [seed_item, 0u64, 0u64],
+            max_stacks: [ms0, 64u16, 64u16],
+            conv_rate: [1u32, 0u32, 0u32],
+            seed_slot: 0u8,
+        }
+    }
+
+    // Build ascending chain up to `max_t - 1` steps, guarding against cycles.
+    let items: [u64; 3] = [seed_item, 0u64, 0u64]
+    let rates: [u32; 3] = [1u32, 0u32, 0u32]
+    let count: u8 = 1u8
+    let seed_slot: u8 = 0u8
+
+    // Step 1: look upward first (matching upstream FractionalDrawerGroup.populateSlots).
+    while count < max_t {
+        let .Some(up) = r.find_higher(ic, items[0u64]) else { break }
+        if up.item == items[0u64] || up.item == items[1u64] || up.item == items[2u64] {
+            break
+        }
+        let next_rate: u64 = rates[0u64].to_u64() * up.rate.to_u64()
+        if next_rate == 0u64 || next_rate > 1_000_000u64 {
+            break
+        }
+        // Shift right by 1 to insert `up` at index 0.
+        if count == 2u8 {
+            items[2u64] = items[1u64]
+            rates[2u64] = rates[1u64]
+        }
+        items[1u64] = items[0u64]
+        rates[1u64] = rates[0u64]
+        items[0u64] = up.item
+        rates[0u64] = next_rate.to_u32()
+        count += 1u8
+        seed_slot += 1u8
+    }
+
+    // Step 2: fill remaining lower slots downward from the lowest item.
+    while count < max_t {
+        let last_i: u64 = (count - 1u8).to_u64()
+        let .Some(lo) = r.find_lower(ic, items[last_i]) else { break }
+        if lo.item == items[0u64] || lo.item == items[1u64] || lo.item == items[2u64] {
+            break
+        }
+        let top_scaled: u64 = rates[0u64].to_u64() * lo.rate.to_u64()
+        if top_scaled == 0u64 || top_scaled > 1_000_000u64 {
+            break
+        }
+        let k: u64 = 0u64
+        while k < count.to_u64() {
+            rates[k] = rates[k] * lo.rate
+            k += 1u64
+        }
+        items[count.to_u64()] = lo.item
+        rates[count.to_u64()] = 1u32
+        count += 1u8
+    }
+
+    let mss: [u16; 3] = [64u16, 64u16, 64u16]
+    let m: u64 = 0u64
+    while m < count.to_u64() {
+        mss[m] = if m == seed_slot.to_u64() { ms0 } else { ic.max_stack_of(ids, items[m]) }
+        m += 1u64
+    }
+    CompChain {
+        open_slots: count,
+        items: items,
+        max_stacks: mss,
+        conv_rate: rates,
+        seed_slot: seed_slot,
+    }
+}

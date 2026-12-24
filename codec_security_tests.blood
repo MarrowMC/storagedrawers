@@ -1,0 +1,502 @@
+namespace storagedrawers
+
+// Save/load round-trip & corruption tests, `MCP1` wrap/unwrap, `NetC2s` spoof
+// rejection, seeded randomized GUI click-sequence conservation, `render.blood`
+// face-label tests, and `marrow.SimHost` end-to-end hook tests.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cst_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+test "sd_save_roundtrip_and_corrupt_rejection" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let w: SdWorld = SdWorld.new()
+    let ms: SdMetaStore = SdMetaStore.new()
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(-1i32, -100i32, 64i32, 250i32), BLK_FRAMED_DRAWER_BASE + 2u32, content.FACE_WEST, cfg)
+    d.attrs.lock_populated = true
+    d.attrs.priority = -2i8
+    d.attrs.owner = PlayerUuid.of(0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64)
+    d.slots[0u64] = DrawerSlot { item_hash: content.id_hash_full("minecraft:diamond"), meta_id: 99u32, max_stack: 64u16, count: 123i64, missing: false }
+    d.slots[3u64].missing = true
+    d.frame = FrameData { side_hash: content.id_hash_full("minecraft:quartz_block"), side_meta: 0u32, trim_hash: content.id_hash_full("minecraft:gold_block"), trim_meta: 0u32, front_hash: 0u64, front_meta: 0u32 }
+    assert d.add_upgrade(UpgradeEntry { kind: .StorageEmerald, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg) == .Added
+    let mid: u32 = ms.intern_drawer(d)
+    assert is_sd_meta_id(mid)
+    // Verify host-safe MCP1 wrap succeeds and preserves `minecraft:max_stack_size`.
+    let .Some(raw_mcp) = ms.table.lookup_by_id(mid) else { assert false; return }
+    let .Some(wrapped) = wrap_sd_mcp1_for_host(raw_mcp) else { assert false; return }
+    let .Some(wp) = component.decode_patch(wrapped.view_of()) else { assert false; return }
+    assert wp.has_key("minecraft:max_stack_size")
+    assert wp.has_key(component.KEY_CUSTOM_DATA)
+
+    w.put_drawer(d)
+    w.put_trim(TrimNode { pos: BlockCoord.new(0i32, 1i32, 2i32, 3i32), block_idx: BLK_WOOD_TRIM_BASE + 3u32, frame: FrameData.empty() })
+    w.put_controller(ControllerNode.new(BlockCoord.new(0i32, 2i32, 2i32, 3i32), BLK_CONTROLLER, content.FACE_EAST))
+    w.put_io(ControllerIoNode { pos: BlockCoord.new(0i32, 3i32, 2i32, 3i32), block_idx: BLK_CONTROLLER_IO, frame: FrameData.empty(), bound: ControllerBinding.empty() })
+    w.put_table(FramingTableNode.new(BlockCoord.new(0i32, 10i32, 64i32, 10i32), content.FACE_NORTH))
+    w.put_button(KeyButtonNode { pos: BlockCoord.new(0i32, 2i32, 3i32, 3i32), block_idx: BLK_KEYBTN_QUANTIFY, support_face: 0u8, powered: true, release_tick: 99u64 })
+
+    let blob: Vec<u8> = encode_world_save(w, ms)
+    let .Some((w2, ms2)) = decode_world_save(blob.view_of(), cfg) else { assert false; return }
+    assert w2.drawers.len() == 1u64 && w2.trims.len() == 1u64 && w2.controllers.len() == 1u64
+    assert w2.ios.len() == 1u64 && w2.tables.len() == 1u64 && w2.buttons.len() == 1u64
+    let d2: DrawerNode = w2.drawers[0u64]
+    assert d2.pos == d.pos && d2.facing == content.FACE_WEST && d2.attrs == d.attrs
+    assert d2.slots[0u64] == d.slots[0u64] && d2.slots[3u64].missing
+    assert d2.upgrades.storage_mult == 64i64 && d2.frame == d.frame
+    assert ms2.get_drawer(mid, d.block_idx, d.pos, d.facing, cfg) is .Some(_)
+
+    // Truncated, empty, and single-bit-flipped blobs MUST all fail closed.
+    assert decode_world_save([], cfg) is .None
+    assert decode_world_save(blob.view_of()[0u64..(blob.len() - 1u64)], cfg) is .None
+    assert decode_world_save(blob.view_of()[0u64..16u64], cfg) is .None
+    let bad: Vec<u8> = blob.clone()
+    bad[20u64] = bad[20u64] ^ 1u8
+    assert decode_world_save(bad.view_of(), cfg) is .None
+    // Bad version even with recomputed CRC.
+    let badv: Vec<u8> = blob.clone()
+    badv[4u64] = 99u8
+    let bl: u64 = badv.len() - 4u64
+    let nc: u32 = crc32_ieee(badv.view_of()[0u64..bl])
+    wire.put_u32_le(mut badv.view_of_mut(), bl, nc)
+    assert decode_world_save(badv.view_of(), cfg) is .None
+}
+
+test "sd_net_c2s_validation_and_gui_5000_click_conservation" {
+    // Malformed / out-of-bounds C2S packets rejected.
+    assert decode_c2s([]) is .None
+    assert decode_c2s([1u8, 2u8, 0u8]) is .None
+    assert decode_c2s([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .None // session_id = 0
+    assert decode_c2s([2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8]) is .None // storage slot >= 4
+    assert decode_c2s([2u8, 1u8, 0u8, 0u8, 0u8, 1u8, 7u8, 0u8, 0u8]) is .None // upgrade slot >= 7
+    assert decode_c2s([2u8, 1u8, 0u8, 0u8, 0u8, 2u8, 36u8, 0u8, 0u8]) is .None // player slot >= 36
+    assert decode_c2s([2u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 3u8, 9u8]) is .None // hotbar arg > 8
+    assert decode_c2s([2u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 1u8]) is .None // stray arg
+    assert decode_c2s([99u8, 0u8]) is .None
+
+    let p: SdC2sPacket = .ScreenClick { session_id: 7u32, zone: REGION_PLAYER, slot: 12u8, action: CLICK_HOTBAR_SWAP, arg: 3u8 }
+    let enc: Vec<u8> = encode_c2s(p)
+    assert decode_c2s(enc.view_of()) == .Some(p)
+
+    // Seeded 5,000-click conservation test on a 2x2 drawer with items (incl. meta_id!) + upgrades.
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let w: SdWorld = SdWorld.new()
+    let meta: SdMetaStore = SdMetaStore.new()
+    let pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    w.put_drawer(DrawerNode.new(pos, 2u32, content.FACE_SOUTH, cfg)) // oak_full_drawers_4
+
+    let it_a: u64 = content.id_hash_full("minecraft:cobblestone")
+    let it_b: u64 = content.id_hash_full("minecraft:oak_planks")
+    let it_u1: u64 = ids.item_hash(0u32) // obsidian storage upgrade
+    let it_u2: u64 = ids.item_hash(2u32) // iron storage upgrade
+
+    let inv: [SdStack; 36] = [SdStack.empty(); 36]
+    inv[0u64] = SdStack.new(it_a, 0u32, 64u16, 64i64)
+    inv[1u64] = SdStack.new(it_a, 0u32, 64u16, 37i64)
+    inv[2u64] = SdStack.new(it_a, 55u32, 64u16, 19i64) // distinct meta_id!
+    inv[3u64] = SdStack.new(it_b, 0u32, 64u16, 50i64)
+    inv[9u64] = SdStack.new(it_u1, 0u32, 64u16, 3i64)
+    inv[10u64] = SdStack.new(it_u2, 0u32, 64u16, 2i64)
+    let carried: SdStack = SdStack.empty()
+    let dropped_a0: i64 = 0i64
+    let dropped_a55: i64 = 0i64
+    let dropped_b: i64 = 0i64
+    let dropped_u1: i64 = 0i64
+    let dropped_u2: i64 = 0i64
+
+    let rng: u64 = 0xDEAD_BEEF_0042_0001u64
+    let step: u32 = 0u32
+    while step < 5_000u32 {
+        let r: u64 = cst_rng(mut rng)
+        let reg: u8 = (r % 3u64).to_u8()
+        let sl: u8 = match reg {
+            0u8 => ((r >> 4u64) % 4u64).to_u8(),
+            1u8 => ((r >> 4u64) % 7u64).to_u8(),
+            _ => ((r >> 4u64) % 12u64).to_u8(),
+        }
+        let act: u8 = ((r >> 12u64) % 6u64).to_u8()
+        // Keep drops rare so items stay active across 5,000 clicks.
+        let act2: u8 = if act == CLICK_DROP && (r % 53u64) != 0u64 { CLICK_PICKUP_ALL } else { act }
+        let arg: u8 = if act2 == CLICK_HOTBAR_SWAP {
+            ((r >> 20u64) % 9u64).to_u8()
+        } else if act2 == CLICK_DROP {
+            ((r >> 20u64) % 2u64).to_u8()
+        } else {
+            0u8
+        }
+        let out: ClickOutcome = apply_screen_click(.Drawer, pos, reg, sl, act2, arg, mut w, mut meta, mut inv, mut carried, cfg, ids, ic, cr)
+        let di: u64 = 0u64
+        while di < out.drops.len() {
+            let ds: SdStack = out.drops[di]
+            if ds.item_hash == it_a && ds.meta_id == 0u32 { dropped_a0 += ds.count }
+            else if ds.item_hash == it_a && ds.meta_id == 55u32 { dropped_a55 += ds.count }
+            else if ds.item_hash == it_b { dropped_b += ds.count }
+            else if ds.item_hash == it_u1 { dropped_u1 += ds.count }
+            else if ds.item_hash == it_u2 { dropped_u2 += ds.count }
+            else { assert false }
+            di += 1u64
+        }
+        step += 1u32
+    }
+
+    // Sum every single item across drawer slots + upgrade slots + inv + carried + dropped.
+    let ca0: i64 = dropped_a0
+    let ca55: i64 = dropped_a55
+    let cb: i64 = dropped_b
+    let cu1: i64 = dropped_u1
+    let cu2: i64 = dropped_u2
+    let d: DrawerNode = w.drawers[0u64]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let s: DrawerSlot = d.slots[i]
+        if s.item_hash == it_a && s.meta_id == 0u32 { ca0 += s.count }
+        if s.item_hash == it_a && s.meta_id == 55u32 { ca55 += s.count }
+        if s.item_hash == it_b { cb += s.count }
+        if s.item_hash == it_u1 { cu1 += s.count }
+        if s.item_hash == it_u2 { cu2 += s.count }
+        i += 1u64
+    }
+    let u: u64 = 0u64
+    while u < 7u64 {
+        if d.upgrades.slots[u].kind == .StorageObsidian { cu1 += 1i64 }
+        if d.upgrades.slots[u].kind == .StorageIron { cu2 += 1i64 }
+        u += 1u64
+    }
+    let p_i: u64 = 0u64
+    while p_i < 36u64 {
+        let s: SdStack = inv[p_i]
+        if s.item_hash == it_a && s.meta_id == 0u32 { ca0 += s.count }
+        if s.item_hash == it_a && s.meta_id == 55u32 { ca55 += s.count }
+        if s.item_hash == it_b { cb += s.count }
+        if s.item_hash == it_u1 { cu1 += s.count }
+        if s.item_hash == it_u2 { cu2 += s.count }
+        p_i += 1u64
+    }
+    if carried.item_hash == it_a && carried.meta_id == 0u32 { ca0 += carried.count }
+    if carried.item_hash == it_a && carried.meta_id == 55u32 { ca55 += carried.count }
+    if carried.item_hash == it_b { cb += carried.count }
+    if carried.item_hash == it_u1 { cu1 += carried.count }
+    if carried.item_hash == it_u2 { cu2 += carried.count }
+
+    assert ca0 == 101i64
+    assert ca55 == 19i64
+    assert cb == 50i64
+    assert cu1 == 3i64
+    assert cu2 == 2i64
+}
+
+test "sd_render_face_labels_culling_and_illumination" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), 0u32, content.FACE_SOUTH, cfg)
+    d.slots[0u64] = DrawerSlot { item_hash: content.id_hash_full("minecraft:gold_ingot"), meta_id: 0u32, max_stack: 64u16, count: 42i64, missing: false }
+    d.attrs.show_quantity = true
+
+    let cam_front: marrow.CameraPose = marrow.CameraPose { x: 0.5f64, y: 64.5f64, z: 3.5f64, yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32, dim: 0i32, pad: 0u64 }
+    let cam_back: marrow.CameraPose = marrow.CameraPose { x: 0.5f64, y: 64.5f64, z: -2.0f64, yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32, dim: 0i32, pad: 0u64 }
+    let cam_far: marrow.CameraPose = marrow.CameraPose { x: 0.5f64, y: 64.5f64, z: 30.0f64, yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32, dim: 0i32, pad: 0u64 }
+
+    let out: Vec<DrawerFaceLabel> = Vec.new<DrawerFaceLabel>()
+    collect_face_labels(d, cam_front, 0u8, 0u8, cfg, mut out)
+    assert out.len() == 1u64 && out[0u64].draw_count && out[0u64].block_light == 1u8
+    // Illumination upgrade lifts block_light to 13.
+    assert d.add_upgrade(UpgradeEntry { kind: .Illumination, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg) == .Added
+    out.clear()
+    collect_face_labels(d, cam_front, 0u8, 0u8, cfg, mut out)
+    assert out.len() == 1u64 && out[0u64].block_light == 13u8
+    // Backface, distance, and concealment culling.
+    out.clear()
+    collect_face_labels(d, cam_back, 15u8, 15u8, cfg, mut out)
+    assert out.is_empty()
+    collect_face_labels(d, cam_far, 15u8, 15u8, cfg, mut out)
+    assert out.is_empty()
+    d.attrs.concealed = true
+    collect_face_labels(d, cam_front, 15u8, 15u8, cfg, mut out)
+    assert out.is_empty()
+}
+
+priv fn cst_ev(hook_id: u16, pid: u32, x: i32, y: i32, z: i32, face: u8, flags: u32, bh: u64, ih: u64, mid: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.player_id = pid
+    ev.dim = 0i32
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = face
+    ev.flags = flags
+    ev.block_hash = bh
+    ev.item_hash = ih
+    ev.meta_id = mid
+    ev
+}
+
+test "sd_simhost_lifecycle_portbus_save_reload_and_no_ghost_screen" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak1: u64 = ids.block_hash(0u32)
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(stone), amount: 64i64, aux_val: 0u64,
+        })
+    }
+
+    // Place oak_full_drawers_1 at (0, 64, 0) facing SOUTH (toward player at z=2.5).
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Right-click front face with 64 stone -> inserts all 64.
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak1, stone, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        // External mod inserts 36 and extracts 10 via PortBus -> net 90!
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, stone, 0u32, 36i64, false) == 36i64
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, stone, 0u32, 10i64, false) == 10i64
+        on_server_tick()
+    }
+
+    // Shift+RMB empty hand opens DrawerScreen; save & reload MUST clear screen (no ghost screen!)
+    // while keeping exact 90 stone persisted!
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, oak1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_world_save()
+        on_world_load()
+        // Verify PortBus still reports 90 stone after reload.
+        let pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 65i32, 0i32, content.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+        assert pv.present && pv.resource_hash == stone && pv.amount == 90i64
+        // Verify screen is closed (no ghost screen).
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].screen.kind == .None
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+        on_shutdown()
+    }
+}
+
+test "sd_compacting_gui_2000_click_conservation_and_framing_craft" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let blk: u64 = content.id_hash_full("minecraft:gold_block")
+    let ing: u64 = content.id_hash_full("minecraft:gold_ingot")
+    let nug: u64 = content.id_hash_full("minecraft:gold_nugget")
+    cr.add_rule(blk, ing, 9u32)
+    cr.add_rule(ing, nug, 9u32)
+
+    let w: SdWorld = SdWorld.new()
+    let meta: SdMetaStore = SdMetaStore.new()
+    let pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    w.put_drawer(DrawerNode.new(pos, BLK_COMP_3, content.FACE_SOUTH, cfg))
+
+    let inv: [SdStack; 36] = [SdStack.empty(); 36]
+    inv[0u64] = SdStack.new(blk, 0u32, 64u16, 10i64)  // 810
+    inv[1u64] = SdStack.new(ing, 0u32, 64u16, 25i64)  // 225
+    inv[2u64] = SdStack.new(nug, 0u32, 64u16, 64i64)  // 64
+    let expected_units: i64 = 10i64 * 81i64 + 25i64 * 9i64 + 64i64
+    let carried: SdStack = SdStack.empty()
+    let dropped_units: i64 = 0i64
+
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let step: u32 = 0u32
+    while step < 2_000u32 {
+        let r: u64 = cst_rng(mut rng)
+        let zone: u8 = if (r & 1u64) == 0u64 { REGION_STORAGE } else { REGION_PLAYER }
+        let sl: u8 = if zone == REGION_STORAGE { ((r >> 4u64) % 3u64).to_u8() } else { ((r >> 4u64) % 10u64).to_u8() }
+        let act: u8 = ((r >> 12u64) % 6u64).to_u8()
+        let act2: u8 = if act == CLICK_DROP && (r % 61u64) != 0u64 { CLICK_QUICK_MOVE } else { act }
+        let arg: u8 = if act2 == CLICK_HOTBAR_SWAP { ((r >> 20u64) % 9u64).to_u8() } else if act2 == CLICK_DROP { ((r >> 20u64) % 2u64).to_u8() } else { 0u8 }
+        let out: ClickOutcome = apply_screen_click(.Drawer, pos, zone, sl, act2, arg, mut w, mut meta, mut inv, mut carried, cfg, ids, ic, cr)
+        let k: u64 = 0u64
+        while k < out.drops.len() {
+            let ds: SdStack = out.drops[k]
+            if ds.item_hash == blk { dropped_units += ds.count * 81i64 }
+            if ds.item_hash == ing { dropped_units += ds.count * 9i64 }
+            if ds.item_hash == nug { dropped_units += ds.count }
+            k += 1u64
+        }
+        step += 1u32
+    }
+    let total: i64 = dropped_units + w.drawers[0u64].comp.pooled_count
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let s: SdStack = inv[i]
+        if s.item_hash == blk { total += s.count * 81i64 }
+        if s.item_hash == ing { total += s.count * 9i64 }
+        if s.item_hash == nug { total += s.count }
+        i += 1u64
+    }
+    if carried.item_hash == blk { total += carried.count * 81i64 }
+    if carried.item_hash == ing { total += carried.count * 9i64 }
+    if carried.item_hash == nug { total += carried.count }
+    assert total == expected_units
+
+    // Framing table GUI craft preserves filled drawer contents and sets FrameData.
+    let fp: BlockCoord = BlockCoord.new(0i32, 10i32, 64i32, 10i32)
+    let tbl: FramingTableNode = FramingTableNode.new(fp, content.FACE_NORTH)
+    let src_d: DrawerNode = DrawerNode.new(fp, 0u32, content.FACE_NORTH, cfg)
+    src_d.slots[0u64] = DrawerSlot { item_hash: ing, meta_id: 0u32, max_stack: 64u16, count: 77i64, missing: false }
+    let src_mid: u32 = meta.intern_drawer(src_d)
+    let quartz: u64 = content.id_hash_full("minecraft:quartz_block")
+    let obsidian: u64 = content.id_hash_full("minecraft:obsidian")
+    tbl.inputs[0u64] = SdStack.new(ids.block_hash(0u32), src_mid, 1u16, 1i64)
+    tbl.inputs[1u64] = SdStack.new(quartz, 0u32, 64u16, 4i64)
+    tbl.inputs[2u64] = SdStack.new(obsidian, 0u32, 64u16, 2i64)
+    w.put_table(tbl)
+    let f_inv: [SdStack; 36] = [SdStack.empty(); 36]
+    let f_car: SdStack = SdStack.empty()
+    let fo: ClickOutcome = apply_screen_click(.Framing, fp, REGION_FRAMING, 4u8, CLICK_PICKUP_ALL, 0u8, mut w, mut meta, mut f_inv, mut f_car, cfg, ids, ic, cr)
+    assert fo.changed && f_car.item_hash == ids.block_hash(BLK_FRAMED_DRAWER_BASE) && f_car.count == 1i64
+    assert w.tables[0u64].inputs[0u64].is_empty()
+    assert w.tables[0u64].inputs[1u64].count == 3i64
+    assert w.tables[0u64].inputs[2u64].count == 1i64
+    let .Some(fd_node) = meta.get_drawer(f_car.meta_id, BLK_FRAMED_DRAWER_BASE, fp, content.FACE_NORTH, cfg) else { assert false; return }
+    assert fd_node.slots[0u64].count == 77i64
+    assert fd_node.frame.side_hash == quartz && fd_node.frame.trim_hash == obsidian && fd_node.frame.front_hash == 0u64
+}
+
+test "sd_simhost_security_break_veto_controller_keybutton_and_heavy" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak1: u64 = ids.block_hash(0u32)
+    let ctrl_h: u64 = ids.block_hash(BLK_CONTROLLER)
+    let kb_h: u64 = ids.block_hash(BLK_KEYBTN_DRAWER)
+    let pkey_h: u64 = ids.item_hash(33u32) // personal_key
+    let prio_h: u64 = ids.item_hash(38u32) // priority_key
+    let rem_h: u64 = ids.item_hash(ITM_REMOTE)
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let dirt: u64 = content.id_hash_full("minecraft:dirt")
+    let ch: u64 = marrow.channel_hash(SD_NET_CHANNEL_NAME)
+
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let _ = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 0.0f64 }) // far away
+
+    // Inject a tiny valid 2x2 RGBA PNG for lock_icon.png to exercise render_drawer_overlays.
+    let px: [u8; 16] = [255u8; 16]
+    let png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, px, false)
+    let lock_ah: u64 = marrow.channel_hash("assets/storagedrawers/textures/block/indicator/lock_icon.png")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+        s.assets.insert(lock_ah, move png)
+    }
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("storagedrawers.filled_heavy_drawers", "true")
+        on_init()
+    }
+
+    // Place controller at (0,64,0), drawer at (1,64,0), keybutton_drawer at (0,65,0) mounted on UP face (support=DOWN).
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ctrl_h, ctrl_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 65i32, 0i32, content.FACE_UP, 0u32, kb_h, kb_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Single RMB on controller with 20 stone (slot 0), then double RMB deposits 40 more stone (slot 5) but NOT dirt (slot 6)!
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(stone), amount: 20i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 5u16, marrow.StackHandle { key: resource.key_from_bits(stone), amount: 40i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 6u16, marrow.StackHandle { key: resource.key_from_bits(dirt), amount: 12i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ctrl_h, stone, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ctrl_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 5u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 6u16).amount == 12i64
+    }
+
+    // Bind remote upgrade on controller front face.
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(rem_h), amount: 1i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ctrl_h, rem_h, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        let bound_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert bound_sh.key.bits == ids.item_hash(ITM_REMOTE_BOUND) && is_sd_meta_id(bound_sh.aux_val.to_u32())
+    }
+
+    // Press keybutton_drawer -> locks drawer at (1,64,0)!
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 65i32, 0i32, content.FACE_UP, 0u32, kb_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_world_render_instanced()
+    }
+
+    // Player 1 claims drawer with personal_key; Player 2 break is VETOED!
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak1, pkey_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.event_cancelled = false }
+    marrow.sim_set_event_context(sim, cst_ev(21u16, 2u32, 1i32, 64i32, 0i32, 0u8, 0u32, oak1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    let vetoed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+    assert vetoed
+
+    // Player 1 opens GUI; spoofed C2S from Player 2 and wrong session_id are ignored;
+    // valid C2S picks up 60 stone into cursor; breaking drawer while open REFUNDS the 60 stone!
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, oak1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_hud_2d()
+    }
+    let bad_pkt: Vec<u8> = encode_c2s(.ScreenClick { session_id: 999u32, zone: REGION_STORAGE, slot: 0u8, action: CLICK_PICKUP_ALL, arg: 0u8 })
+    let good_pkt: Vec<u8> = encode_c2s(.ScreenClick { session_id: 1u32, zone: REGION_STORAGE, slot: 0u8, action: CLICK_PICKUP_ALL, arg: 0u8 })
+    marrow.sim_push_packet(sim, ch, 2u32, good_pkt.view_of()) // wrong sender!
+    marrow.sim_push_packet(sim, ch, 1u32, bad_pkt.view_of())  // wrong session_id!
+    marrow.sim_push_packet(sim, ch, 1u32, [0xFFu8, 0x00u8])   // garbage!
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].screen.carried.is_empty()
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    // Valid click picks up 60 stone onto cursor.
+    marrow.sim_push_packet(sim, ch, 1u32, good_pkt.view_of())
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    // Break drawer by owner while holding 60 stone on cursor -> refunded to player 1 slot 1!
+    marrow.sim_set_event_context(sim, cst_ev(21u16, 1u32, 1i32, 64i32, 0i32, 0u8, 0u32, oak1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_break()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 60i64
+    }
+
+    // Crouch-use priority_key in air cycles to priority_key_p1.
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(prio_h), amount: 1i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, cst_ev(35u16, 1u32, 0i32, 0i32, 0i32, 255u8, 1u32, 0u64, prio_h, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == ids.item_hash(39u32)
+        on_config_reload()
+        on_chunk_load()
+        on_chunk_unload()
+        on_client_tick()
+        on_input()
+        on_net_s2c()
+        on_shutdown()
+    }
+}

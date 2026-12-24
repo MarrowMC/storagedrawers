@@ -1,0 +1,2004 @@
+namespace storagedrawers
+
+// Pure, overflow-safe, conservation-verified Storage Drawers data model:
+// - `DrawerNode` (standard 1x1/1x2/2x2 and compacting 2-tier/3-tier, full & half)
+// - `FractionalPool` (single `i64` `pooled_count`, zero cross-tier phantom dupe)
+// - `UpgradeSlots` (7 slots, additive storage multipliers, all 27 upgrade variants)
+// - `DrawerAttrs` (locks, conceal, quantify, suspend, priority, 128-bit UUID owner)
+// - `FramingTableNode`, `KeyButtonNode`, `FrameData`, `ControllerBinding`,
+//   `DetachedDrawerData`, `KeyringData`, and `DropMode` (`Keep`/`Drop`/`Void`).
+
+/// 128-bit player UUID (or `valid == false` for automation/non-player).
+@derive(Copy, Eq)
+pub struct PlayerUuid {
+    /// True when this represents a real player UUID.
+    pub valid: bool
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns an absent `PlayerUuid`.
+@budget(max_heap_allocs: 0)
+pub fn PlayerUuid.none() -> PlayerUuid {
+    PlayerUuid { valid: false, hi: 0u64, lo: 0u64 }
+}
+
+/// Returns a valid `PlayerUuid`.
+@budget(max_heap_allocs: 0)
+pub fn PlayerUuid.of(hi: u64, lo: u64) -> PlayerUuid {
+    PlayerUuid { valid: true, hi: hi, lo: lo }
+}
+
+/// Exact integer block coordinate across dimensions.
+@derive(Copy, Eq)
+pub struct BlockCoord {
+    /// Dimension ID (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+}
+
+/// Creates a `BlockCoord`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.new(dim: i32, x: i32, y: i32, z: i32) -> BlockCoord {
+    BlockCoord { dim: dim, x: x, y: y, z: z }
+}
+
+/// Returns `c` stepped by 1 block along `face` (`0..5`).
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.offset(c: BlockCoord, face: u8) -> BlockCoord {
+    let (dx, dy, dz): (i32, i32, i32) = face_step(face)
+    BlockCoord { dim: c.dim, x: c.x + dx, y: c.y + dy, z: c.z + dz }
+}
+
+/// Returns the Chebyshev (`L_inf`) distance between `a` and `b` in `i64`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.chebyshev(a: BlockCoord, b: BlockCoord) -> i64 {
+    let dx: i64 = (a.x.to_i64() - b.x.to_i64())
+    let dy: i64 = (a.y.to_i64() - b.y.to_i64())
+    let dz: i64 = (a.z.to_i64() - b.z.to_i64())
+    let ax: i64 = if dx < 0i64 { -dx } else { dx }
+    let ay: i64 = if dy < 0i64 { -dy } else { dy }
+    let az: i64 = if dz < 0i64 { -dz } else { dz }
+    let m: i64 = if ax > ay { ax } else { ay }
+    if m > az { m } else { az }
+}
+
+/// Mixes a `BlockCoord` into a deterministic 64-bit bucket key (callers always
+/// verify exact `BlockCoord` equality on lookup).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn coord_hash(c: BlockCoord) -> u64 {
+    let h: u64 = (c.x.to_i64().to_u64() & 0xFFFF_FFFFu64) * 0x9E37_79B1_85EB_CA87u64
+    h = h ^ ((c.y.to_i64().to_u64() & 0xFFFF_FFFFu64) * 0xC2B2_AE3D_27D4_EB4Fu64)
+    h = h ^ ((c.z.to_i64().to_u64() & 0xFFFF_FFFFu64) * 0x1656_67B1_9E37_79F9u64)
+    h = h ^ ((c.dim.to_i64().to_u64() & 0xFFFF_FFFFu64) * 0x85EB_CA77_C2B2_AE63u64)
+    h = (h ^ (h >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    h = (h ^ (h >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31u64)
+}
+
+/// Lossless item stack value preserving full 64-bit `xxh64` and 32-bit `meta_id`.
+@derive(Copy, Eq)
+pub struct SdStack {
+    /// Canonical `xxh64("ns:path")` (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Maximum stack size (`1..=255`, default `64`).
+    pub max_stack: u16
+    /// Item count (`<= 0` means empty).
+    pub count: i64
+}
+
+/// Returns an empty `SdStack`.
+@budget(max_heap_allocs: 0)
+pub fn SdStack.empty() -> SdStack {
+    SdStack { item_hash: 0u64, meta_id: 0u32, max_stack: 64u16, count: 0i64 }
+}
+
+/// Creates a normalized `SdStack` (returns empty if `item_hash == 0` or `count <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn SdStack.new(item_hash: u64, meta_id: u32, max_stack: u16, count: i64) -> SdStack {
+    if item_hash == 0u64 || count <= 0i64 {
+        return SdStack.empty()
+    }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else { max_stack }
+    SdStack { item_hash: item_hash, meta_id: meta_id, max_stack: ms, count: count }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn SdStack.is_empty(s: SdStack) -> bool {
+    s.item_hash == 0u64 || s.count <= 0i64
+}
+
+/// Returns `true` when `a` and `b` share exact `(item_hash, meta_id)` identity.
+@budget(max_heap_allocs: 0)
+pub fn SdStack.same_item(a: SdStack, b: SdStack) -> bool {
+    a.item_hash != 0u64 && a.item_hash == b.item_hash && a.meta_id == b.meta_id
+}
+
+/// Exact outcome of an insert operation (separates stored vs voided items).
+@derive(Copy, Eq)
+pub struct InsertResult {
+    /// Total items consumed from the caller (`stored + voided`).
+    pub accepted: i64
+    /// Items actually added to the drawer's stored count.
+    pub stored: i64
+    /// Items discarded by a `void_upgrade` or `creative_vending_upgrade`.
+    pub voided: i64
+}
+
+/// Returns a zero `InsertResult`.
+@budget(max_heap_allocs: 0)
+pub fn InsertResult.zero() -> InsertResult {
+    InsertResult { accepted: 0i64, stored: 0i64, voided: 0i64 }
+}
+
+/// Bound controller location stored on `remote_upgrade_bound` / `remote_group_upgrade_bound`.
+@derive(Copy, Eq)
+pub struct ControllerBinding {
+    /// True when bound to a controller coordinate.
+    pub valid: bool
+    /// Target controller coordinate.
+    pub pos: BlockCoord
+}
+
+/// Returns an unbound `ControllerBinding`.
+@budget(max_heap_allocs: 0)
+pub fn ControllerBinding.empty() -> ControllerBinding {
+    ControllerBinding { valid: false, pos: BlockCoord.new(0i32, 0i32, 0i32, 0i32) }
+}
+
+/// Custom material block references for any of the 13 `framed_*` blocks.
+@derive(Copy, Eq)
+pub struct FrameData {
+    /// Side material item/block `xxh64` (`0` = default raw).
+    pub side_hash: u64
+    /// Side material `meta_id`.
+    pub side_meta: u32
+    /// Trim material item/block `xxh64` (`0` = fallback to side/raw).
+    pub trim_hash: u64
+    /// Trim material `meta_id`.
+    pub trim_meta: u32
+    /// Front material item/block `xxh64` (`0` = fallback to side/raw).
+    pub front_hash: u64
+    /// Front material `meta_id`.
+    pub front_meta: u32
+}
+
+/// Returns an empty (unframed) `FrameData`.
+@budget(max_heap_allocs: 0)
+pub fn FrameData.empty() -> FrameData {
+    FrameData {
+        side_hash: 0u64, side_meta: 0u32,
+        trim_hash: 0u64, trim_meta: 0u32,
+        front_hash: 0u64, front_meta: 0u32,
+    }
+}
+
+/// Returns `true` when no frame material is set.
+@budget(max_heap_allocs: 0)
+pub fn FrameData.is_empty(f: FrameData) -> bool {
+    f.side_hash == 0u64 && f.trim_hash == 0u64 && f.front_hash == 0u64
+}
+
+/// Contents of a pulled `detached_drawer` / `detached_drawer_full` item.
+@derive(Copy, Eq)
+pub struct DetachedDrawerData {
+    /// Stored item prototype `xxh64` (`0` when empty).
+    pub item_hash: u64
+    /// Stored item `meta_id`.
+    pub meta_id: u32
+    /// Stored item max stack size.
+    pub max_stack: u16
+    /// Stored item count (`0..=SD_I32_MAX`).
+    pub count: i64
+    /// Stack-limit capacity recorded when pulled (or boosted via `add_detached_upgrade`).
+    pub stack_limit: i64
+    /// True when carrying this item applies `heavyDrawers` Slowness IV.
+    pub is_heavy: bool
+}
+
+/// Returns an empty `DetachedDrawerData`.
+@budget(max_heap_allocs: 0)
+pub fn DetachedDrawerData.empty() -> DetachedDrawerData {
+    DetachedDrawerData {
+        item_hash: 0u64, meta_id: 0u32, max_stack: 64u16,
+        count: 0i64, stack_limit: 0i64, is_heavy: false,
+    }
+}
+
+/// Maximum number of keys stored on a single `keyring`.
+pub const KEYRING_MAX_KEYS: u64 = 16u64
+
+/// Ordered key list stored inside a `keyring` item.
+@derive(Copy, Eq)
+pub struct KeyringData {
+    /// Number of stored keys (`0..=16`).
+    pub len: u8
+    /// Stored keys (`keys[0]` is the currently active key).
+    pub keys: [KeyKind; 16]
+}
+
+/// Returns an empty `KeyringData`.
+@budget(max_heap_allocs: 0)
+pub fn KeyringData.empty() -> KeyringData {
+    KeyringData { len: 0u8, keys: [.None; 16] }
+}
+
+/// Returns the currently active `KeyKind` (`keys[0]`), or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn KeyringData.active_key(kr: KeyringData) -> KeyKind {
+    if kr.len == 0u8 { .None } else { kr.keys[0u64] }
+}
+
+/// Inserts `k` at the front of `kr` if non-`None`, not already present, and not full.
+@budget(max_heap_allocs: 0)
+pub fn KeyringData.try_insert(mut kr: KeyringData, k: KeyKind) -> bool {
+    if k == .None || kr.len.to_u64() >= KEYRING_MAX_KEYS {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < kr.len.to_u64() {
+        if kr.keys[i] == k {
+            return false
+        }
+        i += 1u64
+    }
+    // Shift existing keys right so the newly inserted key becomes active (bundle LIFO).
+    let j: u64 = kr.len.to_u64()
+    while j > 0u64 {
+        kr.keys[j] = kr.keys[j - 1u64]
+        j -= 1u64
+    }
+    kr.keys[0u64] = k
+    kr.len += 1u8
+    true
+}
+
+/// Removes and returns the front (active) key, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn KeyringData.remove_one(mut kr: KeyringData) -> Option<KeyKind> {
+    if kr.len == 0u8 {
+        return .None
+    }
+    let out: KeyKind = kr.keys[0u64]
+    let i: u64 = 0u64
+    let last: u64 = (kr.len - 1u8).to_u64()
+    while i < last {
+        kr.keys[i] = kr.keys[i + 1u64]
+        i += 1u64
+    }
+    kr.keys[last] = .None
+    kr.len -= 1u8
+    .Some(out)
+}
+
+/// Rotates the active key to the back and returns the new active `KeyKind`.
+@budget(max_heap_allocs: 0)
+pub fn KeyringData.rotate(mut kr: KeyringData) -> KeyKind {
+    if kr.len <= 1u8 {
+        return kr.active_key()
+    }
+    let first: KeyKind = kr.keys[0u64]
+    let last: u64 = (kr.len - 1u8).to_u64()
+    let i: u64 = 0u64
+    while i < last {
+        kr.keys[i] = kr.keys[i + 1u64]
+        i += 1u64
+    }
+    kr.keys[last] = first
+    kr.keys[0u64]
+}
+
+/// Security provider tag: default UUID owner.
+pub const SEC_DEFAULT: u8 = 0u8
+/// Security provider tag: CoFH key marker (falls back to strict UUID owner standalone).
+pub const SEC_COFH: u8 = 1u8
+/// Security provider tag: FTB Teams key marker (falls back to strict UUID owner standalone).
+pub const SEC_FTB: u8 = 2u8
+
+/// Persistent key-controlled drawer attributes and ownership.
+@derive(Copy, Eq)
+pub struct DrawerAttrs {
+    /// `LockAttribute.LOCK_POPULATED`: retains item prototype when count reaches 0.
+    pub lock_populated: bool
+    /// `LockAttribute.LOCK_EMPTY`: blocks inserting new items into empty slots.
+    pub lock_empty: bool
+    /// Concealment (shroud) key: hides front-face item labels and counts.
+    pub concealed: bool
+    /// Quantify key: renders front-face item count text.
+    pub show_quantity: bool
+    /// Suspend key: pauses hopper/magnet pickup, balancing, and external automation.
+    pub suspended: bool
+    /// Priority key level in `-2..=2`.
+    pub priority: i8
+    /// Owner UUID (when `owner.valid == true`, drawer is protected).
+    pub owner: PlayerUuid
+    /// Security provider tag (`SEC_DEFAULT`, `SEC_COFH`, `SEC_FTB`).
+    pub security_provider: u8
+}
+
+/// Returns default `DrawerAttrs` honoring `cfg.quantify_show_default`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerAttrs.new(show_qty_default: bool) -> DrawerAttrs {
+    DrawerAttrs {
+        lock_populated: false,
+        lock_empty: false,
+        concealed: false,
+        show_quantity: show_qty_default,
+        suspended: false,
+        priority: 0i8,
+        owner: PlayerUuid.none(),
+        security_provider: SEC_DEFAULT,
+    }
+}
+
+/// Returns `true` when `player` may access a drawer with `attrs`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerAttrs.has_access(attrs: DrawerAttrs, cfg: SdConfig, player: PlayerUuid) -> bool {
+    if !cfg.enable_personal_key || !attrs.owner.valid {
+        return true
+    }
+    player.valid && player.hi == attrs.owner.hi && player.lo == attrs.owner.lo
+}
+
+/// Returns `true` when `player` is the exact owner of `attrs` (or drawer is unclaimed).
+@budget(max_heap_allocs: 0)
+pub fn DrawerAttrs.has_ownership(attrs: DrawerAttrs, cfg: SdConfig, player: PlayerUuid) -> bool {
+    attrs.has_access(cfg, player)
+}
+
+/// One installed upgrade entry in `UpgradeSlots`.
+@derive(Copy, Eq)
+pub struct UpgradeEntry {
+    /// Upgrade variant (`.None` when empty).
+    pub kind: UpgradeKind
+    /// Original item `meta_id` (for bound remote upgrades or renamed upgrades).
+    pub meta_id: u32
+    /// Bound controller coordinate (used when `upgrade_is_remote_bound(kind)`).
+    pub binding: ControllerBinding
+}
+
+/// Returns an empty `UpgradeEntry`.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeEntry.empty() -> UpgradeEntry {
+    UpgradeEntry { kind: .None, meta_id: 0u32, binding: ControllerBinding.empty() }
+}
+
+/// Seven-slot drawer upgrade inventory plus derived cached flags.
+@derive(Copy, Eq)
+pub struct UpgradeSlots {
+    /// The 7 upgrade slots.
+    pub slots: [UpgradeEntry; 7]
+    /// Additive storage multiplier (`>= 1`, clamped to `SD_I32_MAX`).
+    pub storage_mult: i64
+    /// True when `one_stack_upgrade` is active.
+    pub has_one_stack: bool
+    /// True when `void_upgrade` is active.
+    pub has_void: bool
+    /// True when `creative_storage_upgrade` is active.
+    pub has_unlimited: bool
+    /// True when `creative_vending_upgrade` is active.
+    pub has_vending: bool
+    /// True when `conversion_upgrade` is active.
+    pub has_conversion: bool
+    /// True when `illumination_upgrade` is active.
+    pub has_illumination: bool
+    /// True when `fill_level_upgrade` is active.
+    pub has_fill_level: bool
+    /// True when `balance_fill_upgrade` is active.
+    pub has_balance: bool
+    /// True when `portability_upgrade` is active.
+    pub has_portability: bool
+    /// True when `hopper_upgrade` is active.
+    pub has_hopper: bool
+    /// True when at least one enabled magnet upgrade is active.
+    pub has_magnet: bool
+    /// True when an enabled remote upgrade is active.
+    pub has_remote: bool
+    /// True when the active remote upgrade is a group remote upgrade.
+    pub remote_is_group: bool
+    /// Active remote controller binding (if bound).
+    pub remote_binding: ControllerBinding
+    /// Active redstone upgrade mode.
+    pub redstone: RedstoneMode
+    /// Effective magnet range `[horz, up, down]`.
+    pub magnet_range: [i32; 3]
+    /// Magnet tick interval when collecting items.
+    pub magnet_active_rate: u32
+    /// Magnet tick interval when idle.
+    pub magnet_idle_rate: u32
+}
+
+/// Returns empty `UpgradeSlots` with `storage_mult = 1`.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.empty() -> UpgradeSlots {
+    UpgradeSlots {
+        slots: [UpgradeEntry.empty(); 7],
+        storage_mult: 1i64,
+        has_one_stack: false,
+        has_void: false,
+        has_unlimited: false,
+        has_vending: false,
+        has_conversion: false,
+        has_illumination: false,
+        has_fill_level: false,
+        has_balance: false,
+        has_portability: false,
+        has_hopper: false,
+        has_magnet: false,
+        has_remote: false,
+        remote_is_group: false,
+        remote_binding: ControllerBinding.empty(),
+        redstone: .None,
+        magnet_range: [0i32, 0i32, 0i32],
+        magnet_active_rate: 20u32,
+        magnet_idle_rate: 20u32,
+    }
+}
+
+/// Recomputes all cached upgrade flags and multipliers from `slots` and `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.sync(mut u: UpgradeSlots, cfg: SdConfig) {
+    let mult: i64 = 0i64
+    u.has_one_stack = false
+    u.has_void = false
+    u.has_unlimited = false
+    u.has_vending = false
+    u.has_conversion = false
+    u.has_illumination = false
+    u.has_fill_level = false
+    u.has_balance = false
+    u.has_portability = false
+    u.has_hopper = false
+    u.has_magnet = false
+    u.has_remote = false
+    u.remote_is_group = false
+    u.remote_binding = ControllerBinding.empty()
+    u.redstone = .None
+    u.magnet_range = [0i32, 0i32, 0i32]
+    u.magnet_active_rate = 20u32
+    u.magnet_idle_rate = 20u32
+    let best_mag: u8 = 0u8
+
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        let e: UpgradeEntry = u.slots[i]
+        let k: UpgradeKind = e.kind
+        let sl: u8 = upgrade_storage_level(k)
+        if sl > 0u8 {
+            if cfg.storage_enabled[(sl - 1u8).to_u64()] {
+                mult = resource.sat_add_i64(mult, cfg.storage_level_mult(sl))
+            }
+        } else {
+            let ml: u8 = upgrade_magnet_level(k)
+            if ml > 0u8 {
+                let mt: MagnetTierCfg = cfg.magnet_tiers[(ml - 1u8).to_u64()]
+                if mt.enabled {
+                    u.has_magnet = true
+                    if cfg.magnet_additive {
+                        u.magnet_range[0u64] += mt.horz
+                        u.magnet_range[1u64] += mt.up
+                        u.magnet_range[2u64] += mt.down
+                    } else {
+                        if mt.horz > u.magnet_range[0u64] { u.magnet_range[0u64] = mt.horz }
+                        if mt.up > u.magnet_range[1u64] { u.magnet_range[1u64] = mt.up }
+                        if mt.down > u.magnet_range[2u64] { u.magnet_range[2u64] = mt.down }
+                    }
+                    if ml > best_mag {
+                        best_mag = ml
+                        u.magnet_active_rate = if mt.active_speed == 0u32 { 1u32 } else { mt.active_speed }
+                        u.magnet_idle_rate = if mt.idle_speed == 0u32 { 1u32 } else { mt.idle_speed }
+                    }
+                }
+            } else {
+                match k {
+                    .OneStack => if cfg.enable_one_stack { u.has_one_stack = true },
+                    .Void => if cfg.enable_void { u.has_void = true },
+                    .CreativeStorage => if cfg.enable_creative_storage { u.has_unlimited = true },
+                    .CreativeVending => if cfg.enable_creative_vending { u.has_vending = true },
+                    .Conversion => if cfg.enable_conversion { u.has_conversion = true },
+                    .Illumination => if cfg.enable_illumination { u.has_illumination = true },
+                    .FillLevel => if cfg.enable_fill_level { u.has_fill_level = true },
+                    .BalanceFill => if cfg.enable_balance { u.has_balance = true },
+                    .Portability => if cfg.enable_portability { u.has_portability = true },
+                    .Hopper => if cfg.enable_hopper { u.has_hopper = true },
+                    .RedstoneCombined => if u.redstone == .None && cfg.enable_redstone { u.redstone = .Combined },
+                    .RedstoneMin => if u.redstone == .None && cfg.enable_redstone && cfg.enable_redstone_min { u.redstone = .Min },
+                    .RedstoneMax => if u.redstone == .None && cfg.enable_redstone && cfg.enable_redstone_max { u.redstone = .Max },
+                    .Remote => if cfg.enable_remote { u.has_remote = true },
+                    .RemoteBound => if cfg.enable_remote {
+                        u.has_remote = true
+                        u.remote_binding = e.binding
+                    },
+                    .RemoteGroup => if cfg.enable_remote && cfg.enable_remote_group {
+                        u.has_remote = true
+                        u.remote_is_group = true
+                    },
+                    .RemoteGroupBound => if cfg.enable_remote && cfg.enable_remote_group {
+                        u.has_remote = true
+                        u.remote_is_group = true
+                        u.remote_binding = e.binding
+                    },
+                    _ => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    if mult <= 0i64 {
+        mult = 1i64
+    } else if mult > SD_I32_MAX {
+        mult = SD_I32_MAX
+    }
+    u.storage_mult = mult
+    let d: u64 = 0u64
+    while d < 3u64 {
+        if u.magnet_range[d] > cfg.magnet_max_range[d] {
+            u.magnet_range[d] = cfg.magnet_max_range[d]
+        }
+        if u.magnet_range[d] < 0i32 {
+            u.magnet_range[d] = 0i32
+        }
+        d += 1u64
+    }
+}
+
+/// Returns `true` when at least one upgrade slot is occupied.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.has_any(u: UpgradeSlots) -> bool {
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        if u.slots[i].kind != .None { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the first empty upgrade slot index (`0..7`), or `.None` if full.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.first_empty(u: UpgradeSlots) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        if u.slots[i].kind == .None { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Updates the bound controller on the installed remote upgrade (if any).
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.update_remote_binding(
+    mut u: UpgradeSlots,
+    binding: ControllerBinding,
+    new_meta_id: u32,
+    cfg: SdConfig,
+) -> bool {
+    if !binding.valid { return false }
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        let k: UpgradeKind = u.slots[i].kind
+        if upgrade_is_remote(k) {
+            let nk: UpgradeKind = if upgrade_is_remote_group(k) { .RemoteGroupBound } else { .RemoteBound }
+            u.slots[i] = UpgradeEntry { kind: nk, meta_id: new_meta_id, binding: binding }
+            u.sync(cfg)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Unbinds any installed bound remote upgrade (e.g. when its controller is destroyed).
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlots.unbind_remote(mut u: UpgradeSlots, cfg: SdConfig) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        let k: UpgradeKind = u.slots[i].kind
+        if upgrade_is_remote_bound(k) {
+            let nk: UpgradeKind = if upgrade_is_remote_group(k) { .RemoteGroup } else { .Remote }
+            u.slots[i] = UpgradeEntry { kind: nk, meta_id: 0u32, binding: ControllerBinding.empty() }
+            changed = true
+        }
+        i += 1u64
+    }
+    if changed { u.sync(cfg) }
+    changed
+}
+
+/// One slot of a standard (`1x1`, `1x2`, `2x2`) drawer.
+@derive(Copy, Eq)
+pub struct DrawerSlot {
+    /// Stored item prototype `xxh64` (`0` when empty and unlocked).
+    pub item_hash: u64
+    /// Stored item `meta_id`.
+    pub meta_id: u32
+    /// Stored item max stack size (`1..=255`).
+    pub max_stack: u16
+    /// Stored item count (`0..=SD_I32_MAX`).
+    pub count: i64
+    /// True when pulled out with a `drawer_puller`.
+    pub missing: bool
+}
+
+/// Returns an empty `DrawerSlot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.empty() -> DrawerSlot {
+    DrawerSlot { item_hash: 0u64, meta_id: 0u32, max_stack: 64u16, count: 0i64, missing: false }
+}
+
+/// Shared-pool storage backing a 2-tier or 3-tier compacting drawer.
+/// Invariant: `pooled_count` is measured strictly in lowest-tier base units
+/// (`conv_rate[open_slots - 1] == 1` whenever populated), so cross-tier
+/// inserts and extracts can never round or duplicate items.
+@derive(Copy, Eq)
+pub struct FractionalPool {
+    /// Number of active tiers (`1..=3`).
+    pub open_slots: u8
+    /// Canonical item `xxh64` per tier (`0` = highest tier).
+    pub items: [u64; 3]
+    /// `meta_id` for slot 0 when storing a single non-compactable item with metadata.
+    pub meta0: u32
+    /// Max stack size per tier.
+    pub max_stacks: [u16; 3]
+    /// Base units per 1 item of each tier (`0` when tier is inactive).
+    pub conv_rate: [u32; 3]
+    /// Total stored quantity in lowest-tier base units (`0..=SD_I32_MAX`).
+    pub pooled_count: i64
+}
+
+/// Returns an empty `FractionalPool`.
+@budget(max_heap_allocs: 0)
+pub fn FractionalPool.empty() -> FractionalPool {
+    FractionalPool {
+        open_slots: 1u8,
+        items: [0u64, 0u64, 0u64],
+        meta0: 0u32,
+        max_stacks: [64u16, 64u16, 64u16],
+        conv_rate: [0u32, 0u32, 0u32],
+        pooled_count: 0i64,
+    }
+}
+
+/// Returns `true` when `p` has no assigned item prototype.
+@budget(max_heap_allocs: 0)
+pub fn FractionalPool.is_unassigned(p: FractionalPool) -> bool {
+    p.items[0u64] == 0u64 || p.conv_rate[0u64] == 0u32
+}
+
+/// Clears all tier prototypes and resets `pooled_count` to `0`.
+@budget(max_heap_allocs: 0)
+pub fn FractionalPool.clear(mut p: FractionalPool) {
+    p.open_slots = 1u8
+    p.items = [0u64, 0u64, 0u64]
+    p.meta0 = 0u32
+    p.max_stacks = [64u16, 64u16, 64u16]
+    p.conv_rate = [0u32, 0u32, 0u32]
+    p.pooled_count = 0i64
+}
+
+/// Returns the maximum `pooled_count` (in base units) for `stack_cap` stacks of tier 0.
+@budget(max_heap_allocs: 0)
+pub fn FractionalPool.pool_max(p: FractionalPool, stack_cap: i64, unlimited: bool) -> i64 {
+    let r0: i64 = p.conv_rate[0u64].to_i64()
+    if p.items[0u64] == 0u64 || r0 <= 0i64 {
+        return 0i64
+    }
+    let max_t0_hard: i64 = SD_I32_MAX / r0
+    if unlimited {
+        return max_t0_hard * r0
+    }
+    let ms0: i64 = if p.max_stacks[0u64] == 0u16 { 64i64 } else { p.max_stacks[0u64].to_i64() }
+    let sc: i64 = if stack_cap < 0i64 { 0i64 } else { stack_cap }
+    let want_t0: i64 = resource.sat_mul_i64(ms0, sc)
+    let t0: i64 = if want_t0 > max_t0_hard { max_t0_hard } else { want_t0 }
+    t0 * r0
+}
+
+/// Returns the non-overlapping remainder count for tier `slot` (used by `DropMode.Drop`
+/// so `sum(remainder(i) * conv_rate[i]) == pooled_count` with zero duplication).
+@budget(max_heap_allocs: 0)
+pub fn FractionalPool.remainder_count(p: FractionalPool, slot: u64) -> i64 {
+    if slot >= MAX_COMP_TIERS || p.conv_rate[slot] == 0u32 || p.pooled_count <= 0i64 {
+        return 0i64
+    }
+    let r: i64 = p.conv_rate[slot].to_i64()
+    if slot == 0u64 {
+        return p.pooled_count / r
+    }
+    let prev_r: i64 = p.conv_rate[slot - 1u64].to_i64()
+    if prev_r <= 0i64 {
+        return 0i64
+    }
+    (p.pooled_count % prev_r) / r
+}
+
+/// Live or serialized state of a single placed drawer block (standard or compacting).
+@derive(Copy, Eq)
+pub struct DrawerNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Block index in `0..SD_BLOCK_COUNT`.
+    pub block_idx: u32
+    /// Horizontal front facing (`2..=5`, `NORTH..EAST`).
+    pub facing: u8
+    /// Key-controlled attributes and ownership.
+    pub attrs: DrawerAttrs
+    /// 7 upgrade slots + cached flags.
+    pub upgrades: UpgradeSlots
+    /// Standard drawer slots (used when `kind == .StandardDrawer`).
+    pub slots: [DrawerSlot; 4]
+    /// Compacting drawer shared pool (used when `kind == .CompactingDrawer`).
+    pub comp: FractionalPool
+    /// Framed-block material references (used when `spec.framed`).
+    pub frame: FrameData
+    /// Last right-click tick (for 10-tick double-click deposit).
+    pub last_click_tick: u64
+    /// Last right-clicking player UUID.
+    pub last_click_player: PlayerUuid
+    /// Last right-clicked slot index.
+    pub last_click_slot: i32
+    /// Last left-click tick (1-tick debounce matching upstream `FaceSlotBlock`).
+    pub last_left_tick: u64
+    /// Last left-clicking player UUID.
+    pub last_left_player: PlayerUuid
+    /// Next server tick eligible for hopper/magnet pickup.
+    pub next_pickup_tick: u64
+    /// Last emitted redstone/comparator level (`0..=15`, `255` = unsynced).
+    pub last_signal: u8
+    /// Last synced compacting `tier` blockstate (`0..=2`, `255` = unsynced).
+    pub last_comp_tier: u8
+}
+
+/// Creates a new empty `DrawerNode` at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.new(pos: BlockCoord, block_idx: u32, facing: u8, cfg: SdConfig) -> DrawerNode {
+    let f: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    DrawerNode {
+        pos: pos,
+        block_idx: block_idx,
+        facing: f,
+        attrs: DrawerAttrs.new(cfg.quantify_show_default),
+        upgrades: UpgradeSlots.empty(),
+        slots: [DrawerSlot.empty(); 4],
+        comp: FractionalPool.empty(),
+        frame: FrameData.empty(),
+        last_click_tick: 0u64,
+        last_click_player: PlayerUuid.none(),
+        last_click_slot: -1i32,
+        last_left_tick: 0u64,
+        last_left_player: PlayerUuid.none(),
+        next_pickup_tick: 0u64,
+        last_signal: 255u8,
+        last_comp_tier: 255u8,
+    }
+}
+
+/// Returns `true` when `d` is a compacting drawer.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.is_compacting(d: DrawerNode) -> bool {
+    block_spec(d.block_idx).kind == .CompactingDrawer
+}
+
+/// Returns the total slot count (`1`, `2`, `3`, or `4`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_count(d: DrawerNode) -> u8 {
+    block_spec(d.block_idx).slots
+}
+
+/// Returns `true` when any standard slot is currently pulled/missing.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.has_missing_slots(d: DrawerNode) -> bool {
+    if d.is_compacting() { return false }
+    let n: u64 = d.slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if d.slots[i].missing { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `d` holds any item prototype, count, or missing slot.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.has_item_contents(d: DrawerNode) -> bool {
+    if d.is_compacting() {
+        return !d.comp.is_unassigned() || d.comp.pooled_count > 0i64
+    }
+    let n: u64 = d.slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if d.slots[i].item_hash != 0u64 || d.slots[i].count > 0i64 || d.slots[i].missing {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `d` holds any positive stored item count.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.has_stored_items(d: DrawerNode) -> bool {
+    if d.is_compacting() {
+        return d.comp.pooled_count > 0i64
+    }
+    let n: u64 = d.slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if d.slots[i].count > 0i64 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the effective base stack capacity per slot before `storage_mult`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.effective_base_stacks(d: DrawerNode, cfg: SdConfig) -> i64 {
+    if d.upgrades.has_one_stack {
+        return 1i64
+    }
+    let units: i64 = cfg.units_for_block(block_spec(d.block_idx)).to_i64()
+    let base: i64 = if cfg.base_stack_storage < 1i32 { 1i64 } else { cfg.base_stack_storage.to_i64() }
+    let v: i64 = resource.sat_mul_i64(units, base)
+    if v > SD_I32_MAX { SD_I32_MAX } else { v }
+}
+
+/// Returns the effective stack capacity per slot (including `storage_mult`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.stack_capacity(d: DrawerNode, cfg: SdConfig) -> i64 {
+    let v: i64 = resource.sat_mul_i64(d.effective_base_stacks(cfg), d.upgrades.storage_mult)
+    if v > SD_I32_MAX { SD_I32_MAX } else { v }
+}
+
+/// Returns `true` when `slot` is enabled (in range, not missing, and for compacting
+/// drawers either within `open_slots` or slot 0 when unassigned).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_enabled(d: DrawerNode, slot: u64) -> bool {
+    if slot >= d.slot_count().to_u64() {
+        return false
+    }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() { return slot == 0u64 }
+        return slot < d.comp.open_slots.to_u64() && d.comp.conv_rate[slot] > 0u32
+    }
+    !d.slots[slot].missing
+}
+
+/// Returns the stored item prototype `(item_hash, meta_id, max_stack)` for `slot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_proto(d: DrawerNode, slot: u64) -> (u64, u32, u16) {
+    if slot >= d.slot_count().to_u64() {
+        return (0u64, 0u32, 64u16)
+    }
+    if d.is_compacting() {
+        if slot >= MAX_COMP_TIERS || d.comp.conv_rate[slot] == 0u32 {
+            return (0u64, 0u32, 64u16)
+        }
+        let m: u32 = if slot == 0u64 { d.comp.meta0 } else { 0u32 }
+        return (d.comp.items[slot], m, d.comp.max_stacks[slot])
+    }
+    let s: DrawerSlot = d.slots[slot]
+    if s.missing { return (0u64, 0u32, 64u16) }
+    (s.item_hash, s.meta_id, s.max_stack)
+}
+
+/// Returns the displayed/stored item count for `slot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_stored_count(d: DrawerNode, slot: u64) -> i64 {
+    if !d.slot_enabled(slot) {
+        return 0i64
+    }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() || d.comp.conv_rate[slot] == 0u32 {
+            return 0i64
+        }
+        if d.upgrades.has_vending {
+            return SD_I32_MAX
+        }
+        return d.comp.pooled_count / d.comp.conv_rate[slot].to_i64()
+    }
+    let s: DrawerSlot = d.slots[slot]
+    if s.item_hash == 0u64 {
+        return 0i64
+    }
+    if d.upgrades.has_vending {
+        return SD_I32_MAX
+    }
+    s.count
+}
+
+/// Returns the maximum item capacity of `slot` for an item with `item_max_stack`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_max_capacity_for(d: DrawerNode, slot: u64, item_max_stack: u16, cfg: SdConfig) -> i64 {
+    if slot >= d.slot_count().to_u64() {
+        return 0i64
+    }
+    let unlim: bool = d.upgrades.has_unlimited || d.upgrades.has_vending
+    let sc: i64 = d.stack_capacity(cfg)
+    let ms: i64 = if item_max_stack == 0u16 { 64i64 } else { item_max_stack.to_i64() }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() {
+            if unlim { return SD_I32_MAX }
+            let v: i64 = resource.sat_mul_i64(ms, sc)
+            return if v > SD_I32_MAX { SD_I32_MAX } else { v }
+        }
+        if slot >= MAX_COMP_TIERS || d.comp.conv_rate[slot] == 0u32 {
+            return 0i64
+        }
+        let pm: i64 = d.comp.pool_max(sc, unlim)
+        return pm / d.comp.conv_rate[slot].to_i64()
+    }
+    if d.slots[slot].missing {
+        return 0i64
+    }
+    if unlim {
+        return SD_I32_MAX
+    }
+    let v: i64 = resource.sat_mul_i64(ms, sc)
+    if v > SD_I32_MAX { SD_I32_MAX } else { v }
+}
+
+/// Returns the maximum item capacity of `slot` using its stored prototype's stack size.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_max_capacity(d: DrawerNode, slot: u64, cfg: SdConfig) -> i64 {
+    let (h, _m, ms): (u64, u32, u16) = d.slot_proto(slot)
+    if h == 0u64 {
+        return d.slot_max_capacity_for(slot, 64u16, cfg)
+    }
+    d.slot_max_capacity_for(slot, ms, cfg)
+}
+
+/// Returns the remaining non-void capacity of `slot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.slot_remaining(d: DrawerNode, slot: u64, cfg: SdConfig) -> i64 {
+    if !d.slot_enabled(slot) { return 0i64 }
+    if d.upgrades.has_vending { return SD_I32_MAX }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() {
+            return d.slot_max_capacity_for(slot, 64u16, cfg)
+        }
+        let r: i64 = d.comp.conv_rate[slot].to_i64()
+        if r <= 0i64 { return 0i64 }
+        let pm: i64 = d.comp.pool_max(d.stack_capacity(cfg), d.upgrades.has_unlimited)
+        if pm <= d.comp.pooled_count { return 0i64 }
+        return (pm - d.comp.pooled_count) / r
+    }
+    let cap: i64 = d.slot_max_capacity(slot, cfg)
+    let cur: i64 = d.slots[slot].count
+    if cap <= cur { 0i64 } else { cap - cur }
+}
+
+/// Returns `true` when `item_hash`/`meta_id` is permitted to be stored inside drawers
+/// (enforces `storeDenyList` and blocks recursive filled-drawer/detached-drawer nesting).
+@budget(max_heap_allocs: 0)
+pub fn is_item_storable(
+    cfg: SdConfig,
+    ids: IdCatalog,
+    item_hash: u64,
+    meta_id: u32,
+    is_filled_drawer_meta: bool,
+) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    if cfg.store_deny.contains(item_hash) {
+        return false
+    }
+    if !cfg.filled_can_store_in_drawers {
+        if ids.find_block(item_hash) is .Some(bi) {
+            if block_is_drawer(block_spec(bi)) && meta_id != 0u32 && is_filled_drawer_meta {
+                return false
+            }
+        }
+        if ids.find_item(item_hash) is .Some(ii) {
+            if ii == ITM_DETACHED_FULL {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Inserts up to `stack.count` items into `slot` of `d`.
+/// When `allow_empty` is `false`, unassigned slots are skipped (used by double-click
+/// controller dumps and hopper/magnet matching).
+/// When `allow_convert` is `true`, caller has already verified conversion equivalence
+/// against the slot's existing prototype.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.insert_slot(
+    mut d: DrawerNode,
+    slot: u64,
+    stack: SdStack,
+    allow_empty: bool,
+    allow_convert: bool,
+    simulate: bool,
+    cfg: SdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    comp_reg: CompTierRegistry,
+    is_filled_drawer_meta: bool,
+) -> InsertResult {
+    if stack.is_empty() || slot >= d.slot_count().to_u64() {
+        return InsertResult.zero()
+    }
+    if !is_item_storable(cfg, ids, stack.item_hash, stack.meta_id, is_filled_drawer_meta) {
+        return InsertResult.zero()
+    }
+    let ms: u16 = if stack.max_stack == 0u16 { ic.max_stack_of(ids, stack.item_hash) } else { stack.max_stack }
+    let amt: i64 = if stack.count > SD_I32_MAX { SD_I32_MAX } else { stack.count }
+
+    if d.is_compacting() {
+        if d.comp.is_unassigned() {
+            if !allow_empty || d.attrs.lock_empty {
+                return InsertResult.zero()
+            }
+            let chain: CompChain = comp_reg.resolve_chain(
+                ic, ids, stack.item_hash, stack.meta_id, ms, d.slot_count(), cfg.compacting_enabled,
+            )
+            let tmp: FractionalPool = FractionalPool {
+                open_slots: chain.open_slots,
+                items: chain.items,
+                meta0: if chain.open_slots == 1u8 { stack.meta_id } else { 0u32 },
+                max_stacks: chain.max_stacks,
+                conv_rate: chain.conv_rate,
+                pooled_count: 0i64,
+            }
+            let ss: u64 = chain.seed_slot.to_u64()
+            let rate: i64 = tmp.conv_rate[ss].to_i64()
+            if rate <= 0i64 { return InsertResult.zero() }
+            if d.upgrades.has_vending {
+                if !simulate {
+                    d.comp = tmp
+                }
+                return InsertResult { accepted: amt, stored: 0i64, voided: amt }
+            }
+            let pm: i64 = tmp.pool_max(d.stack_capacity(cfg), d.upgrades.has_unlimited)
+            let can_add: i64 = pm / rate
+            let will_add: i64 = if amt < can_add { amt } else { can_add }
+            let voided: i64 = if d.upgrades.has_void { amt - will_add } else { 0i64 }
+            if will_add == 0i64 && voided == 0i64 {
+                return InsertResult.zero()
+            }
+            if !simulate {
+                tmp.pooled_count = will_add * rate
+                d.comp = tmp
+            }
+            return InsertResult { accepted: will_add + voided, stored: will_add, voided: voided }
+        }
+
+        // Assigned compacting drawer: match the requested slot (or any matching tier when clicking slot).
+        if slot >= d.comp.open_slots.to_u64() || d.comp.conv_rate[slot] == 0u32 {
+            return InsertResult.zero()
+        }
+        let slot_meta: u32 = if slot == 0u64 { d.comp.meta0 } else { 0u32 }
+        let exact: bool = d.comp.items[slot] == stack.item_hash && slot_meta == stack.meta_id
+        let conv_ok: bool = allow_convert && d.upgrades.has_conversion && stack.meta_id == 0u32 && slot_meta == 0u32
+        if !exact && !conv_ok {
+            return InsertResult.zero()
+        }
+        if d.upgrades.has_vending {
+            return InsertResult { accepted: amt, stored: 0i64, voided: amt }
+        }
+        let rate: i64 = d.comp.conv_rate[slot].to_i64()
+        let pm: i64 = d.comp.pool_max(d.stack_capacity(cfg), d.upgrades.has_unlimited)
+        let raw_rem: i64 = if pm > d.comp.pooled_count { pm - d.comp.pooled_count } else { 0i64 }
+        let can_add: i64 = raw_rem / rate
+        let will_add: i64 = if amt < can_add { amt } else { can_add }
+        let voided: i64 = if d.upgrades.has_void { amt - will_add } else { 0i64 }
+        if !simulate && will_add > 0i64 {
+            d.comp.pooled_count += will_add * rate
+        }
+        return InsertResult { accepted: will_add + voided, stored: will_add, voided: voided }
+    }
+
+    // Standard drawer slot.
+    let s: DrawerSlot = d.slots[slot]
+    if s.missing {
+        return InsertResult.zero()
+    }
+    if s.item_hash == 0u64 {
+        if !allow_empty || d.attrs.lock_empty {
+            return InsertResult.zero()
+        }
+        let cap: i64 = d.slot_max_capacity_for(slot, ms, cfg)
+        if d.upgrades.has_vending {
+            if !simulate {
+                d.slots[slot] = DrawerSlot { item_hash: stack.item_hash, meta_id: stack.meta_id, max_stack: ms, count: 0i64, missing: false }
+            }
+            return InsertResult { accepted: amt, stored: 0i64, voided: amt }
+        }
+        let will_add: i64 = if amt < cap { amt } else { cap }
+        let voided: i64 = if d.upgrades.has_void { amt - will_add } else { 0i64 }
+        if will_add == 0i64 && voided == 0i64 {
+            return InsertResult.zero()
+        }
+        if !simulate {
+            d.slots[slot] = DrawerSlot { item_hash: stack.item_hash, meta_id: stack.meta_id, max_stack: ms, count: will_add, missing: false }
+        }
+        return InsertResult { accepted: will_add + voided, stored: will_add, voided: voided }
+    }
+
+    let exact: bool = s.item_hash == stack.item_hash && s.meta_id == stack.meta_id
+    let conv_ok: bool = allow_convert && d.upgrades.has_conversion && s.meta_id == 0u32 && stack.meta_id == 0u32
+    if !exact && !conv_ok {
+        return InsertResult.zero()
+    }
+    if d.upgrades.has_vending {
+        return InsertResult { accepted: amt, stored: 0i64, voided: amt }
+    }
+    let cap: i64 = d.slot_max_capacity_for(slot, s.max_stack, cfg)
+    let rem: i64 = if cap > s.count { cap - s.count } else { 0i64 }
+    let will_add: i64 = if amt < rem { amt } else { rem }
+    let voided: i64 = if d.upgrades.has_void { amt - will_add } else { 0i64 }
+    if !simulate && will_add > 0i64 {
+        d.slots[slot].count = s.count + will_add
+    }
+    InsertResult { accepted: will_add + voided, stored: will_add, voided: voided }
+}
+
+/// Inserts into a compacting drawer by matching whichever active tier equals `stack`
+/// (or initializing when unassigned), or into the first matching slot of a standard drawer.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.insert_any(
+    mut d: DrawerNode,
+    stack: SdStack,
+    allow_empty: bool,
+    simulate: bool,
+    cfg: SdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    comp_reg: CompTierRegistry,
+    is_filled_drawer_meta: bool,
+) -> InsertResult {
+    if stack.is_empty() { return InsertResult.zero() }
+    let n: u64 = d.slot_count().to_u64()
+    let rem: SdStack = stack
+    let tot_acc: i64 = 0i64
+    let tot_st: i64 = 0i64
+    let tot_vd: i64 = 0i64
+
+    // Pass 1: populated/matching slots first.
+    let i: u64 = 0u64
+    while i < n && rem.count > 0i64 {
+        let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(i)
+        if ph != 0u64 && ph == rem.item_hash && pm == rem.meta_id {
+            let r: InsertResult = d.insert_slot(i, rem, false, false, simulate, cfg, ids, ic, comp_reg, is_filled_drawer_meta)
+            tot_acc += r.accepted
+            tot_st += r.stored
+            tot_vd += r.voided
+            rem.count -= r.accepted
+            if d.is_compacting() {
+                return InsertResult { accepted: tot_acc, stored: tot_st, voided: tot_vd }
+            }
+        }
+        i += 1u64
+    }
+    // Pass 2: empty slots if allowed.
+    if allow_empty && rem.count > 0i64 {
+        let j: u64 = 0u64
+        while j < n && rem.count > 0i64 {
+            let (ph, _pm, _pms): (u64, u32, u16) = d.slot_proto(j)
+            if ph == 0u64 {
+                let r: InsertResult = d.insert_slot(j, rem, true, false, simulate, cfg, ids, ic, comp_reg, is_filled_drawer_meta)
+                tot_acc += r.accepted
+                tot_st += r.stored
+                tot_vd += r.voided
+                rem.count -= r.accepted
+                if d.is_compacting() { break }
+            }
+            j += 1u64
+        }
+    }
+    InsertResult { accepted: tot_acc, stored: tot_st, voided: tot_vd }
+}
+
+/// Extracts up to `max_amount` items from `slot` of `d`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.extract_slot(mut d: DrawerNode, slot: u64, max_amount: i64, simulate: bool) -> SdStack {
+    if max_amount <= 0i64 || !d.slot_enabled(slot) {
+        return SdStack.empty()
+    }
+    let want: i64 = if max_amount > SD_I32_MAX { SD_I32_MAX } else { max_amount }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() || d.comp.conv_rate[slot] == 0u32 {
+            return SdStack.empty()
+        }
+        let ih: u64 = d.comp.items[slot]
+        let im: u32 = if slot == 0u64 { d.comp.meta0 } else { 0u32 }
+        let ms: u16 = d.comp.max_stacks[slot]
+        if d.upgrades.has_vending {
+            return SdStack.new(ih, im, ms, want)
+        }
+        let rate: i64 = d.comp.conv_rate[slot].to_i64()
+        let avail: i64 = d.comp.pooled_count / rate
+        let take: i64 = if want < avail { want } else { avail }
+        if take <= 0i64 {
+            return SdStack.empty()
+        }
+        if !simulate {
+            d.comp.pooled_count -= take * rate
+            if d.comp.pooled_count == 0i64 && !d.attrs.lock_populated {
+                d.comp.clear()
+            }
+        }
+        return SdStack.new(ih, im, ms, take)
+    }
+
+    let s: DrawerSlot = d.slots[slot]
+    if s.missing || s.item_hash == 0u64 {
+        return SdStack.empty()
+    }
+    if d.upgrades.has_vending {
+        return SdStack.new(s.item_hash, s.meta_id, s.max_stack, want)
+    }
+    let take: i64 = if want < s.count { want } else { s.count }
+    if take <= 0i64 {
+        return SdStack.empty()
+    }
+    if !simulate {
+        let left: i64 = s.count - take
+        if left == 0i64 && !d.attrs.lock_populated {
+            d.slots[slot] = DrawerSlot.empty()
+        } else {
+            d.slots[slot].count = left
+        }
+    }
+    SdStack.new(s.item_hash, s.meta_id, s.max_stack, take)
+}
+
+/// Clears any locked-at-zero prototypes when unlocking `LOCK_POPULATED`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.prune_empty_unlocked(mut d: DrawerNode) {
+    if d.attrs.lock_populated {
+        return
+    }
+    if d.is_compacting() {
+        if d.comp.pooled_count <= 0i64 && !d.upgrades.has_vending {
+            d.comp.clear()
+        }
+        return
+    }
+    let n: u64 = d.slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if !d.slots[i].missing && d.slots[i].count <= 0i64 && !d.upgrades.has_vending {
+            d.slots[i] = DrawerSlot.empty()
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when all currently stored items fit inside `cand_upgrades`.
+@budget(max_heap_allocs: 0)
+priv fn drw_fits_upgrades(d: DrawerNode, cand: UpgradeSlots, cfg: SdConfig) -> bool {
+    if cand.has_unlimited || cand.has_vending {
+        return true
+    }
+    let base: i64 = if cand.has_one_stack {
+        1i64
+    } else {
+        let u: i64 = cfg.units_for_block(block_spec(d.block_idx)).to_i64()
+        let b: i64 = if cfg.base_stack_storage < 1i32 { 1i64 } else { cfg.base_stack_storage.to_i64() }
+        resource.sat_mul_i64(u, b)
+    }
+    let sc: i64 = resource.sat_mul_i64(base, cand.storage_mult)
+    let sc_c: i64 = if sc > SD_I32_MAX { SD_I32_MAX } else { sc }
+    if d.is_compacting() {
+        if d.comp.is_unassigned() || d.comp.pooled_count <= 0i64 {
+            return true
+        }
+        return d.comp.pooled_count <= d.comp.pool_max(sc_c, false)
+    }
+    let n: u64 = d.slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let s: DrawerSlot = d.slots[i]
+        if !s.missing && s.item_hash != 0u64 && s.count > 0i64 {
+            let ms: i64 = if s.max_stack == 0u16 { 64i64 } else { s.max_stack.to_i64() }
+            let cap: i64 = resource.sat_mul_i64(ms, sc_c)
+            let cap_c: i64 = if cap > SD_I32_MAX { SD_I32_MAX } else { cap }
+            if s.count > cap_c {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drw_group_conflicts(u: UpgradeSlots, kind: UpgradeKind, ignore_slot: u64) -> bool {
+    if upgrade_allows_multiple(kind) {
+        return false
+    }
+    let g: u8 = upgrade_group_id(kind)
+    let i: u64 = 0u64
+    while i < UPGRADE_SLOT_COUNT {
+        if i != ignore_slot && u.slots[i].kind != .None {
+            if upgrade_group_id(u.slots[i].kind) == g {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `kind` can be added into an empty upgrade slot of `d`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.can_add_upgrade(d: DrawerNode, kind: UpgradeKind, cfg: SdConfig) -> bool {
+    if kind == .None || !cfg.is_upgrade_enabled(kind) {
+        return false
+    }
+    if cfg.detached_force_max_cap && d.has_missing_slots() {
+        return false
+    }
+    if drw_group_conflicts(d.upgrades, kind, UPGRADE_SLOT_COUNT) {
+        return false
+    }
+    let .Some(empty_i) = d.upgrades.first_empty() else {
+        // Still report compatibility separately from fullness? Check capacity with a simulated slot.
+        if kind == .OneStack {
+            let sim: UpgradeSlots = d.upgrades
+            sim.has_one_stack = true
+            return drw_fits_upgrades(d, sim, cfg)
+        }
+        return true
+    }
+    let sim: UpgradeSlots = d.upgrades
+    sim.slots[empty_i] = UpgradeEntry { kind: kind, meta_id: 0u32, binding: ControllerBinding.empty() }
+    sim.sync(cfg)
+    drw_fits_upgrades(d, sim, cfg)
+}
+
+/// Returns `true` when the upgrade in `slot` (`0..7`) can be safely removed without
+/// exceeding the drawer's remaining capacity.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.can_remove_upgrade(d: DrawerNode, slot: u64, cfg: SdConfig) -> bool {
+    if slot >= UPGRADE_SLOT_COUNT || d.upgrades.slots[slot].kind == .None {
+        return false
+    }
+    if cfg.detached_force_max_cap && d.has_missing_slots() {
+        return false
+    }
+    let sim: UpgradeSlots = d.upgrades
+    sim.slots[slot] = UpgradeEntry.empty()
+    sim.sync(cfg)
+    drw_fits_upgrades(d, sim, cfg)
+}
+
+/// Returns `true` when `slot` (`0..7`) can be directly replaced with `entry`
+/// (supports empty slot insert, removal, and direct storage-upgrade swap).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.can_set_upgrade(d: DrawerNode, slot: u64, kind: UpgradeKind, cfg: SdConfig) -> bool {
+    if slot >= UPGRADE_SLOT_COUNT {
+        return false
+    }
+    if cfg.detached_force_max_cap && d.has_missing_slots() {
+        return false
+    }
+    if kind == .None {
+        return d.upgrades.slots[slot].kind == .None || d.can_remove_upgrade(slot, cfg)
+    }
+    if !cfg.is_upgrade_enabled(kind) {
+        return false
+    }
+    if drw_group_conflicts(d.upgrades, kind, slot) {
+        return false
+    }
+    let sim: UpgradeSlots = d.upgrades
+    sim.slots[slot] = UpgradeEntry { kind: kind, meta_id: 0u32, binding: ControllerBinding.empty() }
+    sim.sync(cfg)
+    drw_fits_upgrades(d, sim, cfg)
+}
+
+/// Atomically installs `entry` in `slot`, returning the previous `UpgradeEntry` on success.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.set_upgrade(
+    mut d: DrawerNode,
+    slot: u64,
+    entry: UpgradeEntry,
+    cfg: SdConfig,
+) -> Option<UpgradeEntry> {
+    if !d.can_set_upgrade(slot, entry.kind, cfg) {
+        return .None
+    }
+    let prev: UpgradeEntry = d.upgrades.slots[slot]
+    d.upgrades.slots[slot] = entry
+    d.upgrades.sync(cfg)
+    if prev.kind == .CreativeVending && !d.upgrades.has_vending {
+        d.prune_empty_unlocked()
+    }
+    .Some(prev)
+}
+
+/// Result of attempting to install an upgrade via right-click.
+@derive(Copy, Eq)
+pub enum AddUpgradeStatus {
+    /// Installed into the first empty slot.
+    Added
+    /// Blocked by missing detached slot (`forceMaxCapacityCheck`).
+    MissingSlots
+    /// Incompatible, disabled, duplicate group, or would exceed capacity.
+    CannotAdd
+    /// All 7 upgrade slots are full.
+    MaxUpgrades
+    /// Copied bound controller onto an already-installed remote upgrade (not consumed).
+    ReboundRemote
+}
+
+/// Attempts to add `entry` to the first empty upgrade slot of `d`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.add_upgrade(mut d: DrawerNode, entry: UpgradeEntry, cfg: SdConfig) -> AddUpgradeStatus {
+    if cfg.detached_force_max_cap && d.has_missing_slots() {
+        return .MissingSlots
+    }
+    if upgrade_is_remote_bound(entry.kind) && d.upgrades.has_remote && entry.binding.valid {
+        if d.upgrades.update_remote_binding(entry.binding, entry.meta_id, cfg) {
+            return .ReboundRemote
+        }
+    }
+    if !d.can_add_upgrade(entry.kind, cfg) {
+        return .CannotAdd
+    }
+    let .Some(si) = d.upgrades.first_empty() else {
+        return .MaxUpgrades
+    }
+    d.upgrades.slots[si] = entry
+    d.upgrades.sync(cfg)
+    .Added
+}
+
+/// Computes the exact `0..=15` redstone/comparator level matching upstream
+/// `BlockEntityDrawers.getRedstoneLevel` (`0` empty, `15` full, `ceil(ratio * 14)` else).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.redstone_level(d: DrawerNode, cfg: SdConfig) -> u8 {
+    if d.upgrades.redstone == .None {
+        return 0u8
+    }
+    let n: u64 = d.slot_count().to_u64()
+    if d.is_compacting() {
+        // Compacting drawers share one pool; evaluate tier 0..open_slots consistently.
+        if d.comp.is_unassigned() { return 0u8 }
+        if d.upgrades.has_vending { return 15u8 }
+        let pm: i64 = d.comp.pool_max(d.stack_capacity(cfg), d.upgrades.has_unlimited)
+        if pm <= 0i64 || d.comp.pooled_count <= 0i64 { return 0u8 }
+        if d.comp.pooled_count >= pm { return 15u8 }
+        let num: i64 = d.comp.pooled_count
+        let r: f64 = (num.to_f64() / pm.to_f64()) * 14.0f64
+        let c: i32 = drw_ceil_pos(r)
+        return if c < 1i32 { 1u8 } else if c > 14i32 { 14u8 } else { c.to_u8() }
+    }
+    let active: u32 = 0u32
+    let all_full: bool = true
+    let any_full: bool = false
+    let any_nonzero: bool = false
+    let all_nonzero: bool = true
+    let sum_r: f64 = 0.0f64
+    let min_r: f64 = 2.0f64
+    let max_r: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        if d.slot_enabled(i) {
+            let cnt: i64 = d.slot_stored_count(i)
+            let cap: i64 = d.slot_max_capacity(i, cfg)
+            let ratio: f64 = if cap > 0i64 && cnt > 0i64 {
+                if cnt >= cap { 1.0f64 } else { cnt.to_f64() / cap.to_f64() }
+            } else {
+                0.0f64
+            }
+            if cnt >= cap && cap > 0i64 {
+                any_full = true
+            } else {
+                all_full = false
+            }
+            if cnt > 0i64 {
+                any_nonzero = true
+            } else {
+                all_nonzero = false
+            }
+            sum_r += ratio
+            if ratio < min_r { min_r = ratio }
+            if ratio > max_r { max_r = ratio }
+            active += 1u32
+        }
+        i += 1u64
+    }
+    if active == 0u32 { return 0u8 }
+    match d.upgrades.redstone {
+        .Combined => {
+            if !any_nonzero { return 0u8 }
+            if all_full { return 15u8 }
+            let c: i32 = drw_ceil_pos((sum_r / active.to_f64()) * 14.0f64)
+            if c < 1i32 { 1u8 } else if c > 14i32 { 14u8 } else { c.to_u8() }
+        }
+        .Min => {
+            if !all_nonzero { return 0u8 }
+            if all_full { return 15u8 }
+            let c: i32 = drw_ceil_pos(min_r * 14.0f64)
+            if c < 1i32 { 1u8 } else if c > 14i32 { 14u8 } else { c.to_u8() }
+        }
+        .Max => {
+            if !any_nonzero { return 0u8 }
+            if any_full { return 15u8 }
+            let c: i32 = drw_ceil_pos(max_r * 14.0f64)
+            if c < 1i32 { 1u8 } else if c > 14i32 { 14u8 } else { c.to_u8() }
+        }
+        .None => 0u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drw_ceil_pos(v: f64) -> i32 {
+    if v <= 0.0f64 || !std.f64.is_finite(v) { return 0i32 }
+    if v >= 15.0f64 { return 15i32 }
+    let t: i32 = v.to_i32()
+    if t.to_f64() < v { t + 1i32 } else { t }
+}
+
+/// Applies a key (`Drawer`, `Quantify`, `Shroud`, `Suspend`, `Priority*`, `Personal*`)
+/// to `d`, enforcing ownership and config flags. Returns `true` if handled.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.apply_key(mut d: DrawerNode, key: KeyKind, player: PlayerUuid, cfg: SdConfig) -> bool {
+    if !cfg.is_key_enabled(key) {
+        return false
+    }
+    if key == .PersonalUnlock {
+        d.attrs.owner = PlayerUuid.none()
+        d.attrs.security_provider = SEC_DEFAULT
+        return true
+    }
+    if !d.attrs.has_access(cfg, player) {
+        return false
+    }
+    match key {
+        .Drawer => {
+            let next: bool = !d.attrs.lock_populated
+            d.attrs.lock_populated = next
+            d.attrs.lock_empty = next
+            if !next { d.prune_empty_unlocked() }
+            true
+        }
+        .Quantify => {
+            d.attrs.show_quantity = !d.attrs.show_quantity
+            true
+        }
+        .Shroud => {
+            d.attrs.concealed = !d.attrs.concealed
+            true
+        }
+        .Suspend => {
+            d.attrs.suspended = !d.attrs.suspended
+            true
+        }
+        .Personal => drw_toggle_personal(mut d, player, SEC_DEFAULT, cfg),
+        .PersonalCofh => drw_toggle_personal(mut d, player, SEC_COFH, cfg),
+        .PersonalFtb => drw_toggle_personal(mut d, player, SEC_FTB, cfg),
+        .Priority0 => {
+            d.attrs.priority = next_priority_level(d.attrs.priority)
+            true
+        }
+        .PriorityP1 => { d.attrs.priority = if d.attrs.priority == 1i8 { 0i8 } else { 1i8 }; true }
+        .PriorityP2 => { d.attrs.priority = if d.attrs.priority == 2i8 { 0i8 } else { 2i8 }; true }
+        .PriorityN1 => { d.attrs.priority = if d.attrs.priority == -1i8 { 0i8 } else { -1i8 }; true }
+        .PriorityN2 => { d.attrs.priority = if d.attrs.priority == -2i8 { 0i8 } else { -2i8 }; true }
+        _ => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drw_toggle_personal(mut d: DrawerNode, player: PlayerUuid, prov: u8, cfg: SdConfig) -> bool {
+    if !player.valid { return false }
+    if !d.attrs.owner.valid {
+        d.attrs.owner = player
+        d.attrs.security_provider = prov
+        return true
+    }
+    if d.attrs.has_ownership(cfg, player) {
+        d.attrs.owner = PlayerUuid.none()
+        d.attrs.security_provider = SEC_DEFAULT
+        return true
+    }
+    false
+}
+
+/// Pulls a single standard drawer slot out into a `DetachedDrawerData`.
+/// Compacting drawers cannot be detached (matches upstream `canDetach()`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.pull_slot(mut d: DrawerNode, slot: u64, cfg: SdConfig) -> Option<DetachedDrawerData> {
+    if !cfg.detached_enable || d.is_compacting() || slot >= d.slot_count().to_u64() {
+        return .None
+    }
+    let s: DrawerSlot = d.slots[slot]
+    if s.missing {
+        return .None
+    }
+    let cap: i64 = d.stack_capacity(cfg)
+    let heavy: bool = cfg.detached_heavy && !d.upgrades.has_portability && s.count > 0i64
+    let out: DetachedDrawerData = if s.item_hash == 0u64 || s.count <= 0i64 {
+        DetachedDrawerData {
+            item_hash: 0u64, meta_id: 0u32, max_stack: 64u16,
+            count: 0i64, stack_limit: cap, is_heavy: false,
+        }
+    } else {
+        DetachedDrawerData {
+            item_hash: s.item_hash, meta_id: s.meta_id, max_stack: s.max_stack,
+            count: s.count, stack_limit: cap, is_heavy: heavy,
+        }
+    }
+    d.slots[slot] = DrawerSlot { item_hash: 0u64, meta_id: 0u32, max_stack: 64u16, count: 0i64, missing: true }
+    .Some(out)
+}
+
+/// Returns a `DetachedDrawerData` into a missing standard drawer slot.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.return_slot(mut d: DrawerNode, slot: u64, data: DetachedDrawerData, cfg: SdConfig) -> bool {
+    if !cfg.detached_enable || d.is_compacting() || slot >= d.slot_count().to_u64() {
+        return false
+    }
+    if !d.slots[slot].missing || data.count < 0i64 || data.count > SD_I32_MAX {
+        return false
+    }
+    let ms: u16 = if data.max_stack == 0u16 { 64u16 } else { data.max_stack }
+    // Compute capacity as if the slot were present.
+    let unlim: bool = d.upgrades.has_unlimited || d.upgrades.has_vending
+    let sc: i64 = d.stack_capacity(cfg)
+    let max_items: i64 = if unlim {
+        SD_I32_MAX
+    } else {
+        let v: i64 = resource.sat_mul_i64(ms.to_i64(), sc)
+        if v > SD_I32_MAX { SD_I32_MAX } else { v }
+    }
+    if data.count > max_items {
+        return false
+    }
+    if cfg.detached_force_max_cap && data.stack_limit < sc {
+        return false
+    }
+    if data.item_hash == 0u64 || data.count == 0i64 {
+        d.slots[slot] = DrawerSlot.empty()
+    } else {
+        d.slots[slot] = DrawerSlot {
+            item_hash: data.item_hash,
+            meta_id: data.meta_id,
+            max_stack: ms,
+            count: data.count,
+            missing: false,
+        }
+    }
+    if d.upgrades.has_balance && !d.attrs.suspended && data.item_hash != 0u64 {
+        d.rebalance_local(data.item_hash, data.meta_id, cfg)
+    }
+    true
+}
+
+/// Evenly rebalances all matching slots inside this single standard drawer
+/// (exact sum conservation, skips vending and missing slots).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.rebalance_local(mut d: DrawerNode, item_hash: u64, meta_id: u32, cfg: SdConfig) {
+    if d.is_compacting() || item_hash == 0u64 || d.upgrades.has_vending || d.attrs.suspended {
+        return
+    }
+    let n: u64 = d.slot_count().to_u64()
+    let idxs: [u64; 4] = [0u64; 4]
+    let cnt: u64 = 0u64
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let s: DrawerSlot = d.slots[i]
+        if !s.missing && s.item_hash == item_hash && s.meta_id == meta_id {
+            idxs[cnt] = i
+            cnt += 1u64
+            total += s.count
+        }
+        i += 1u64
+    }
+    if cnt <= 1u64 {
+        return
+    }
+    let _ = cfg
+    let div: i64 = total / cnt.to_i64()
+    let rem: i64 = total - div * cnt.to_i64()
+    let k: u64 = 0u64
+    while k < cnt {
+        let si: u64 = idxs[k]
+        let share: i64 = if k.to_i64() < rem { div + 1i64 } else { div }
+        d.slots[si].count = share
+        if share == 0i64 && !d.attrs.lock_populated {
+            d.slots[si] = DrawerSlot.empty()
+        }
+        k += 1u64
+    }
+}
+
+/// Re-trims a wooden standard drawer to `trim_block_idx`'s wood type in place.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.retrim(mut d: DrawerNode, trim_block_idx: u32) -> bool {
+    let cur: BlockSpec = block_spec(d.block_idx)
+    if cur.kind != .StandardDrawer || cur.framed {
+        return false
+    }
+    let tsp: BlockSpec = block_spec(trim_block_idx)
+    if tsp.kind != .Trim || tsp.framed || tsp.wood == cur.wood {
+        return false
+    }
+    let .Some(target) = wood_drawer_block_idx(tsp.wood, cur.slots, cur.half) else {
+        return false
+    }
+    d.block_idx = target
+    true
+}
+
+/// Re-partitions a standard drawer to `target_block_idx` (same depth, different
+/// slot count `1/2/4`) when all populated slots hold the same `(item_hash, meta_id)`
+/// and the redistributed counts fit without losing a single item.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.repartition(mut d: DrawerNode, target_block_idx: u32, cfg: SdConfig) -> bool {
+    let cur: BlockSpec = block_spec(d.block_idx)
+    let tgt: BlockSpec = block_spec(target_block_idx)
+    if cur.kind != .StandardDrawer || tgt.kind != .StandardDrawer || cur.framed || tgt.framed {
+        return false
+    }
+    if cur.half != tgt.half || cur.slots == tgt.slots || d.has_missing_slots() {
+        return false
+    }
+    let first_h: u64 = 0u64
+    let first_m: u32 = 0u32
+    let first_ms: u16 = 64u16
+    let agg: i64 = 0i64
+    let i: u64 = 0u64
+    while i < cur.slots.to_u64() {
+        let s: DrawerSlot = d.slots[i]
+        if s.item_hash != 0u64 {
+            if first_h == 0u64 {
+                first_h = s.item_hash
+                first_m = s.meta_id
+                first_ms = s.max_stack
+            } else if s.item_hash != first_h || s.meta_id != first_m {
+                return false
+            }
+            agg += s.count
+        }
+        i += 1u64
+    }
+    let tn: i64 = tgt.slots.to_i64()
+    let div: i64 = agg / tn
+    let rem: i64 = agg - div * tn
+    let max_share: i64 = if rem > 0i64 { div + 1i64 } else { div }
+    // Verify target capacity (no silent overflow/loss).
+    let probe: DrawerNode = d
+    probe.block_idx = target_block_idx
+    if first_h != 0u64 && max_share > probe.slot_max_capacity_for(0u64, first_ms, cfg) {
+        return false
+    }
+    d.block_idx = target_block_idx
+    d.slots = [DrawerSlot.empty(); 4]
+    if first_h != 0u64 {
+        let k: u64 = 0u64
+        while k < tgt.slots.to_u64() {
+            let share: i64 = if k.to_i64() < rem { div + 1i64 } else { div }
+            if share > 0i64 || d.attrs.lock_populated {
+                d.slots[k] = DrawerSlot {
+                    item_hash: first_h, meta_id: first_m, max_stack: first_ms,
+                    count: share, missing: false,
+                }
+            }
+            k += 1u64
+        }
+    }
+    true
+}
+
+/// Collects loose world drops for `DropMode.Drop` (upgrades + up to `drop_stack_limit`
+/// item stacks; never drops items from a `creative_vending_upgrade` drawer; uses
+/// `remainder_count` on compacting drawers so the shared pool is never duplicated).
+pub fn DrawerNode.collect_drop_mode_items(d: DrawerNode, ids: IdCatalog, cfg: SdConfig) -> Vec<SdStack> {
+    let out: Vec<SdStack> = Vec.new<SdStack>()
+    let ui: u64 = 0u64
+    while ui < UPGRADE_SLOT_COUNT {
+        let e: UpgradeEntry = d.upgrades.slots[ui]
+        if upgrade_item_idx(e.kind) is .Some(ii) {
+            out.push(SdStack.new(ids.item_hash(ii), e.meta_id, 64u16, 1i64))
+        }
+        ui += 1u64
+    }
+    if d.upgrades.has_vending {
+        return out
+    }
+    let stacks_left: u32 = cfg.drop_stack_limit
+    if d.is_compacting() {
+        let t: u64 = 0u64
+        while t < d.comp.open_slots.to_u64() && stacks_left > 0u32 {
+            let rem_cnt: i64 = d.comp.remainder_count(t)
+            let ih: u64 = d.comp.items[t]
+            let im: u32 = if t == 0u64 { d.comp.meta0 } else { 0u32 }
+            let ms: u16 = if d.comp.max_stacks[t] == 0u16 { 64u16 } else { d.comp.max_stacks[t] }
+            drw_push_split_drops(mut out, mut stacks_left, ih, im, ms, rem_cnt)
+            t += 1u64
+        }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < d.slot_count().to_u64() && stacks_left > 0u32 {
+        let s: DrawerSlot = d.slots[i]
+        if !s.missing && s.item_hash != 0u64 && s.count > 0i64 {
+            let ms: u16 = if s.max_stack == 0u16 { 64u16 } else { s.max_stack }
+            drw_push_split_drops(mut out, mut stacks_left, s.item_hash, s.meta_id, ms, s.count)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn drw_push_split_drops(
+    mut out: Vec<SdStack>,
+    mut stacks_left: u32,
+    ih: u64,
+    im: u32,
+    ms: u16,
+    total: i64,
+) {
+    let left: i64 = total
+    let step: i64 = ms.to_i64()
+    while left > 0i64 && stacks_left > 0u32 {
+        let chunk: i64 = if left < step { left } else { step }
+        out.push(SdStack.new(ih, im, ms, chunk))
+        left -= chunk
+        stacks_left -= 1u32
+    }
+}
+
+/// Returns `true` when carrying a serialized `DrawerNode` item should trigger Slowness IV.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.is_heavy_item(d: DrawerNode, cfg: SdConfig) -> bool {
+    cfg.filled_heavy && !d.upgrades.has_portability && d.has_stored_items()
+}
+
+/// Returns `true` when a drawer's dropped item must carry serialized `MCP1` state
+/// (in `DropMode.Keep`, or whenever framed materials are set).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.needs_item_state(d: DrawerNode, cfg: SdConfig) -> bool {
+    if !d.frame.is_empty() {
+        return true
+    }
+    if cfg.drop_mode != .Keep {
+        return false
+    }
+    d.has_item_contents() || d.upgrades.has_any()
+        || d.attrs.lock_populated || d.attrs.lock_empty
+        || d.attrs.concealed || d.attrs.suspended
+        || d.attrs.priority != 0i8 || d.attrs.owner.valid
+        || d.attrs.show_quantity != cfg.quantify_show_default
+}
+
+/// Two-block-wide Framing Table state (anchored at the `RIGHT` / `active=false` block).
+@derive(Copy, Eq)
+pub struct FramingTableNode {
+    /// Anchor (`RIGHT`, `active=false`) coordinate.
+    pub pos: BlockCoord
+    /// Horizontal facing (`2..=5`). Partner `LEFT` is at `pos.offset(horiz_ccw(facing))`.
+    pub facing: u8
+    /// Input slots: `0` = source block, `1` = side material, `2` = trim material, `3` = front material.
+    pub inputs: [SdStack; 4]
+}
+
+/// Creates an empty `FramingTableNode`.
+@budget(max_heap_allocs: 0)
+pub fn FramingTableNode.new(pos: BlockCoord, facing: u8) -> FramingTableNode {
+    let f: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    FramingTableNode { pos: pos, facing: f, inputs: [SdStack.empty(); 4] }
+}
+
+/// Returns the coordinate of the `LEFT` (`active=true`) partner half.
+@budget(max_heap_allocs: 0)
+pub fn FramingTableNode.left_pos(t: FramingTableNode) -> BlockCoord {
+    t.pos.offset(horiz_ccw(t.facing))
+}
+
+/// Computes the preview `(target_block_idx, FrameData)` if `t.inputs` form a valid
+/// framing recipe (requires source `IFramedSourceBlock` and at least `side` material).
+@budget(max_heap_allocs: 0)
+pub fn FramingTableNode.preview(t: FramingTableNode, ids: IdCatalog, cfg: SdConfig) -> Option<(u32, FrameData)> {
+    if !cfg.framed_enable {
+        return .None
+    }
+    let src: SdStack = t.inputs[0u64]
+    let side: SdStack = t.inputs[1u64]
+    if src.is_empty() || side.is_empty() {
+        return .None
+    }
+    let .Some(src_bi) = ids.find_block(src.item_hash) else {
+        return .None
+    }
+    let .Some(tgt_bi) = framed_target_block_idx(src_bi) else {
+        return .None
+    }
+    if cfg.material_deny.contains(side.item_hash) {
+        return .None
+    }
+    let trim: SdStack = t.inputs[2u64]
+    let front: SdStack = t.inputs[3u64]
+    if !trim.is_empty() && cfg.material_deny.contains(trim.item_hash) {
+        return .None
+    }
+    if !front.is_empty() && cfg.material_deny.contains(front.item_hash) {
+        return .None
+    }
+    let fd: FrameData = FrameData {
+        side_hash: side.item_hash,
+        side_meta: side.meta_id,
+        trim_hash: if trim.is_empty() { 0u64 } else { trim.item_hash },
+        trim_meta: if trim.is_empty() { 0u32 } else { trim.meta_id },
+        front_hash: if front.is_empty() { 0u64 } else { front.item_hash },
+        front_meta: if front.is_empty() { 0u32 } else { front.meta_id },
+    }
+    .Some((tgt_bi, fd))
+}
+
+/// Consumes 1 item from each non-empty input slot after crafting one framed block.
+@budget(max_heap_allocs: 0)
+pub fn FramingTableNode.consume_one(mut t: FramingTableNode) -> u32 {
+    let src_meta: u32 = t.inputs[0u64].meta_id
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !t.inputs[i].is_empty() {
+            let left: i64 = t.inputs[i].count - 1i64
+            if left <= 0i64 {
+                t.inputs[i] = SdStack.empty()
+            } else {
+                t.inputs[i].count = left
+            }
+        }
+        i += 1u64
+    }
+    src_meta
+}
+
+/// Placed `keybutton_*` state.
+@derive(Copy, Eq)
+pub struct KeyButtonNode {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// Block index (`BLK_KEYBTN_*`).
+    pub block_idx: u32
+    /// Direction pointing INTO the supporting block (`0..5`).
+    pub support_face: u8
+    /// True while momentarily depressed.
+    pub powered: bool
+    /// Server tick when the button pops back out (`powered = false`).
+    pub release_tick: u64
+}
+
+/// Placed trim block (tracks `FrameData` for `framed_trim` and BFS connectivity).
+@derive(Copy, Eq)
+pub struct TrimNode {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// Block index.
+    pub block_idx: u32
+    /// Frame materials (for `framed_trim`).
+    pub frame: FrameData
+}
+
+/// Placed `controller_io` / `framed_controller_io` block.
+@derive(Copy, Eq)
+pub struct ControllerIoNode {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// Block index.
+    pub block_idx: u32
+    /// Frame materials (for `framed_controller_io`).
+    pub frame: FrameData
+    /// Bound parent controller coordinate (updated by controller BFS).
+    pub bound: ControllerBinding
+}

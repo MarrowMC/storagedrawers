@@ -1,0 +1,1111 @@
+namespace storagedrawers
+
+// World-level Storage Drawers registry, Drawer Controller BFS network (with
+// remote & remote-group upgrades, priority sorting, balance-fill, group key
+// toggles, and Controller IO delegation), and pure interaction handlers.
+
+/// Upstream controller slot priority buckets (lower number = higher insert priority).
+pub const PRI_LOCKED: u8 = 0u8
+/// Normal unlocked populated slot.
+pub const PRI_NORMAL: u8 = 1u8
+/// Locked populated slot with `void_upgrade`.
+pub const PRI_LOCKED_VOID: u8 = 2u8
+/// Unlocked populated slot with `void_upgrade`.
+pub const PRI_VOID: u8 = 3u8
+/// Unlocked empty slot.
+pub const PRI_EMPTY: u8 = 4u8
+/// Empty slot locked with `LOCK_EMPTY`.
+pub const PRI_LOCKED_EMPTY: u8 = 5u8
+/// Disabled or missing slot.
+pub const PRI_DISABLED: u8 = 6u8
+
+/// Maximum nodes visited during a single controller BFS (hard safety bound).
+pub const MAX_NETWORK_NODES: u64 = 16_384u64
+
+/// One sorted `(drawer_pos, slot)` reference inside a `ControllerNode` cache.
+@derive(Copy, Eq)
+pub struct NetSlotRef {
+    /// Drawer block coordinate.
+    pub pos: BlockCoord
+    /// Local slot index (`0..3`).
+    pub slot: u8
+    /// Priority key group (`-2..=2`, higher comes first).
+    pub prio_group: i8
+    /// Priority bucket (`PRI_*`, lower comes first).
+    pub prio_bucket: u8
+}
+
+/// Placed `controller` / `framed_controller` node and its cached BFS network.
+pub struct ControllerNode {
+    /// Controller coordinate.
+    pub pos: BlockCoord
+    /// Block index (`BLK_CONTROLLER` or `BLK_FRAMED_CONTROLLER`).
+    pub block_idx: u32
+    /// Horizontal front facing (`2..=5`).
+    pub facing: u8
+    /// Frame materials (for `framed_controller`).
+    pub frame: FrameData
+    /// Connected drawer coordinates discovered by BFS + remote upgrades.
+    pub drawers: Vec<BlockCoord>
+    /// Connected `controller_io` coordinates.
+    pub ios: Vec<BlockCoord>
+    /// Priority-sorted slot list for insert/extract routing.
+    pub sorted_slots: Vec<NetSlotRef>
+    /// True when topology or drawer attributes changed and BFS must rerun.
+    pub dirty: bool
+    /// Last right-click tick (for 10-tick double-click deposit-all).
+    pub last_click_tick: u64
+    /// Last right-clicking player UUID.
+    pub last_click_player: PlayerUuid
+}
+
+/// Creates a new `ControllerNode`.
+pub fn ControllerNode.new(pos: BlockCoord, block_idx: u32, facing: u8) -> ControllerNode {
+    let f: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    ControllerNode {
+        pos: pos,
+        block_idx: block_idx,
+        facing: f,
+        frame: FrameData.empty(),
+        drawers: Vec.new<BlockCoord>(),
+        ios: Vec.new<BlockCoord>(),
+        sorted_slots: Vec.new<NetSlotRef>(),
+        dirty: true,
+        last_click_tick: 0u64,
+        last_click_player: PlayerUuid.none(),
+    }
+}
+
+/// All placed Storage Drawers blocks in a world, with O(1) hash-indexed lookups
+/// and exact `BlockCoord` collision fallback.
+pub struct SdWorld {
+    /// All placed standard and compacting drawers.
+    pub drawers: Vec<DrawerNode>
+    /// Hash index into `drawers` (fast path; verified by `pos == c`).
+    priv drawer_idx: Map<u64, u32>
+    /// All placed trim blocks.
+    pub trims: Vec<TrimNode>
+    /// Hash index into `trims`.
+    priv trim_idx: Map<u64, u32>
+    /// All placed controllers.
+    pub controllers: Vec<ControllerNode>
+    /// All placed controller IO proxies.
+    pub ios: Vec<ControllerIoNode>
+    /// All placed framing tables (anchored at `RIGHT` half).
+    pub tables: Vec<FramingTableNode>
+    /// All placed key buttons.
+    pub buttons: Vec<KeyButtonNode>
+    /// Monotonic topology/content revision for save & render checks.
+    pub revision: u64
+}
+
+/// Creates an empty `SdWorld`.
+pub fn SdWorld.new() -> SdWorld {
+    SdWorld {
+        drawers: Vec.new<DrawerNode>(),
+        drawer_idx: Map.new<u64, u32>(),
+        trims: Vec.new<TrimNode>(),
+        trim_idx: Map.new<u64, u32>(),
+        controllers: Vec.new<ControllerNode>(),
+        ios: Vec.new<ControllerIoNode>(),
+        tables: Vec.new<FramingTableNode>(),
+        buttons: Vec.new<KeyButtonNode>(),
+        revision: 0u64,
+    }
+}
+
+/// Clears all blocks in `w`.
+pub fn SdWorld.clear(mut w: SdWorld) {
+    w.drawers.clear()
+    w.drawer_idx = Map.new<u64, u32>()
+    w.trims.clear()
+    w.trim_idx = Map.new<u64, u32>()
+    w.controllers.clear()
+    w.ios.clear()
+    w.tables.clear()
+    w.buttons.clear()
+    w.revision += 1u64
+}
+
+/// Rebuilds fast lookup maps after deserialization.
+pub fn SdWorld.rebuild_indices(mut w: SdWorld) {
+    w.drawer_idx = Map.new<u64, u32>()
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        w.drawer_idx.insert(coord_hash(w.drawers[i].pos), i.to_u32())
+        i += 1u64
+    }
+    w.trim_idx = Map.new<u64, u32>()
+    let j: u64 = 0u64
+    while j < w.trims.len() {
+        w.trim_idx.insert(coord_hash(w.trims[j].pos), j.to_u32())
+        j += 1u64
+    }
+    w.mark_all_controllers_dirty()
+}
+
+/// Marks every controller in `w` dirty for lazy BFS refresh.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.mark_all_controllers_dirty(mut w: SdWorld) {
+    let i: u64 = 0u64
+    while i < w.controllers.len() {
+        w.controllers[i].dirty = true
+        i += 1u64
+    }
+}
+
+/// Finds a drawer's dense index in `w.drawers`.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_drawer(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let h: u64 = coord_hash(pos)
+    if w.drawer_idx.lookup(h) is .Some(idx) {
+        let u: u64 = idx.to_u64()
+        if u < w.drawers.len() && w.drawers[u].pos == pos {
+            return .Some(u)
+        }
+    } else {
+        return .None
+    }
+    // Collision fallback.
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        if w.drawers[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a trim's dense index in `w.trims`.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_trim(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let h: u64 = coord_hash(pos)
+    if w.trim_idx.lookup(h) is .Some(idx) {
+        let u: u64 = idx.to_u64()
+        if u < w.trims.len() && w.trims[u].pos == pos {
+            return .Some(u)
+        }
+    } else {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < w.trims.len() {
+        if w.trims[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a controller's dense index in `w.controllers`.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_controller(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.controllers.len() {
+        if w.controllers[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a controller IO's dense index in `w.ios`.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_io(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.ios.len() {
+        if w.ios[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a framing table by either its `RIGHT` anchor or `LEFT` partner coordinate.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_table(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.tables.len() {
+        if w.tables[i].pos == pos || w.tables[i].left_pos() == pos {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a key button's dense index in `w.buttons`.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.find_button(w: SdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.buttons.len() {
+        if w.buttons[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `pos` holds any `INetworked` Storage Drawers block.
+@budget(max_heap_allocs: 0)
+pub fn SdWorld.is_networked_at(w: SdWorld, pos: BlockCoord) -> bool {
+    w.find_drawer(pos).is_some()
+        || w.find_trim(pos).is_some()
+        || w.find_controller(pos).is_some()
+        || w.find_io(pos).is_some()
+}
+
+/// Inserts or replaces a `DrawerNode`.
+pub fn SdWorld.put_drawer(mut w: SdWorld, node: DrawerNode) {
+    if w.find_drawer(node.pos) is .Some(i) {
+        w.drawers[i] = node
+    } else {
+        let idx: u32 = w.drawers.len().to_u32()
+        w.drawer_idx.insert(coord_hash(node.pos), idx)
+        w.drawers.push(node)
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+}
+
+/// Removes and returns the `DrawerNode` at `pos`, if present.
+pub fn SdWorld.remove_drawer(mut w: SdWorld, pos: BlockCoord) -> Option<DrawerNode> {
+    let .Some(i) = w.find_drawer(pos) else { return .None }
+    let last: u64 = w.drawers.len() - 1u64
+    let removed: DrawerNode = w.drawers[i]
+    if i != last {
+        let moved: DrawerNode = w.drawers[last]
+        w.drawers[i] = moved
+        w.drawer_idx.insert(coord_hash(moved.pos), i.to_u32())
+    }
+    let _ = try { w.drawers.pop()? } catch { NotFound { .. } => removed }
+    let rh: u64 = coord_hash(pos)
+    if w.drawer_idx.lookup(rh) is .Some(cur) {
+        if cur.to_u64() == i || cur.to_u64() >= w.drawers.len() {
+            let _ = w.drawer_idx.remove(rh)
+            // Re-point if a moved node happened to share the same hash.
+            if i < w.drawers.len() && coord_hash(w.drawers[i].pos) == rh {
+                w.drawer_idx.insert(rh, i.to_u32())
+            }
+        }
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Inserts or replaces a `TrimNode`.
+pub fn SdWorld.put_trim(mut w: SdWorld, node: TrimNode) {
+    if w.find_trim(node.pos) is .Some(i) {
+        w.trims[i] = node
+    } else {
+        let idx: u32 = w.trims.len().to_u32()
+        w.trim_idx.insert(coord_hash(node.pos), idx)
+        w.trims.push(node)
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+}
+
+/// Removes and returns the `TrimNode` at `pos`, if present.
+pub fn SdWorld.remove_trim(mut w: SdWorld, pos: BlockCoord) -> Option<TrimNode> {
+    let .Some(i) = w.find_trim(pos) else { return .None }
+    let last: u64 = w.trims.len() - 1u64
+    let removed: TrimNode = w.trims[i]
+    if i != last {
+        let moved: TrimNode = w.trims[last]
+        w.trims[i] = moved
+        w.trim_idx.insert(coord_hash(moved.pos), i.to_u32())
+    }
+    let _ = try { w.trims.pop()? } catch { NotFound { .. } => removed }
+    let rh: u64 = coord_hash(pos)
+    if w.trim_idx.lookup(rh) is .Some(cur) {
+        if cur.to_u64() == i || cur.to_u64() >= w.trims.len() {
+            let _ = w.trim_idx.remove(rh)
+            if i < w.trims.len() && coord_hash(w.trims[i].pos) == rh {
+                w.trim_idx.insert(rh, i.to_u32())
+            }
+        }
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Inserts or replaces a `ControllerNode`.
+pub fn SdWorld.put_controller(mut w: SdWorld, move node: ControllerNode) {
+    if w.find_controller(node.pos) is .Some(i) {
+        w.controllers[i] = move node
+    } else {
+        w.controllers.push(move node)
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+}
+
+/// Removes a `ControllerNode` at `pos`, unbinding any `controller_io` and remote upgrades
+/// that pointed to it. Returns its `FrameData` if removed.
+pub fn SdWorld.remove_controller(mut w: SdWorld, pos: BlockCoord, cfg: SdConfig) -> Option<(u32, FrameData)> {
+    let .Some(i) = w.find_controller(pos) else { return .None }
+    let bi: u32 = w.controllers[i].block_idx
+    let fd: FrameData = w.controllers[i].frame
+    let last: u64 = w.controllers.len() - 1u64
+    if i != last {
+        let tail: ControllerNode = try { w.controllers.pop()? } catch {
+            NotFound { .. } => return .None,
+        }
+        w.controllers[i] = move tail
+    } else {
+        let _ = try { w.controllers.pop()? } catch { NotFound { .. } => return .None }
+    }
+    let io_i: u64 = 0u64
+    while io_i < w.ios.len() {
+        if w.ios[io_i].bound.valid && w.ios[io_i].bound.pos == pos {
+            w.ios[io_i].bound = ControllerBinding.empty()
+        }
+        io_i += 1u64
+    }
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        if w.drawers[di].upgrades.remote_binding.valid && w.drawers[di].upgrades.remote_binding.pos == pos {
+            let _ = w.drawers[di].upgrades.unbind_remote(cfg)
+        }
+        di += 1u64
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+    .Some((bi, fd))
+}
+
+/// Inserts or replaces a `ControllerIoNode`.
+pub fn SdWorld.put_io(mut w: SdWorld, node: ControllerIoNode) {
+    if w.find_io(node.pos) is .Some(i) {
+        w.ios[i] = node
+    } else {
+        w.ios.push(node)
+    }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+}
+
+/// Removes and returns the `ControllerIoNode` at `pos`.
+pub fn SdWorld.remove_io(mut w: SdWorld, pos: BlockCoord) -> Option<ControllerIoNode> {
+    let .Some(i) = w.find_io(pos) else { return .None }
+    let removed: ControllerIoNode = w.ios[i]
+    let last: u64 = w.ios.len() - 1u64
+    if i != last { w.ios[i] = w.ios[last] }
+    let _ = try { w.ios.pop()? } catch { NotFound { .. } => removed }
+    w.mark_all_controllers_dirty()
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Inserts or replaces a `FramingTableNode`.
+pub fn SdWorld.put_table(mut w: SdWorld, node: FramingTableNode) {
+    if w.find_table(node.pos) is .Some(i) {
+        w.tables[i] = node
+    } else {
+        w.tables.push(node)
+    }
+    w.revision += 1u64
+}
+
+/// Removes and returns the `FramingTableNode` containing `pos` (either half).
+pub fn SdWorld.remove_table(mut w: SdWorld, pos: BlockCoord) -> Option<FramingTableNode> {
+    let .Some(i) = w.find_table(pos) else { return .None }
+    let removed: FramingTableNode = w.tables[i]
+    let last: u64 = w.tables.len() - 1u64
+    if i != last { w.tables[i] = w.tables[last] }
+    let _ = try { w.tables.pop()? } catch { NotFound { .. } => removed }
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Inserts or replaces a `KeyButtonNode`.
+pub fn SdWorld.put_button(mut w: SdWorld, node: KeyButtonNode) {
+    if w.find_button(node.pos) is .Some(i) {
+        w.buttons[i] = node
+    } else {
+        w.buttons.push(node)
+    }
+    w.revision += 1u64
+}
+
+/// Removes and returns the `KeyButtonNode` at `pos`.
+pub fn SdWorld.remove_button(mut w: SdWorld, pos: BlockCoord) -> Option<KeyButtonNode> {
+    let .Some(i) = w.find_button(pos) else { return .None }
+    let removed: KeyButtonNode = w.buttons[i]
+    let last: u64 = w.buttons.len() - 1u64
+    if i != last { w.buttons[i] = w.buttons[last] }
+    let _ = try { w.buttons.pop()? } catch { NotFound { .. } => removed }
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Computes the upstream `PRI_*` bucket for `(d, slot)`.
+@budget(max_heap_allocs: 0)
+pub fn drawer_slot_priority_bucket(d: DrawerNode, slot: u64) -> u8 {
+    if !d.slot_enabled(slot) {
+        return PRI_DISABLED
+    }
+    let (ph, _pm, _pms): (u64, u32, u16) = d.slot_proto(slot)
+    if ph == 0u64 {
+        return if d.attrs.lock_empty { PRI_LOCKED_EMPTY } else { PRI_EMPTY }
+    }
+    if d.upgrades.has_void {
+        return if d.attrs.lock_populated { PRI_LOCKED_VOID } else { PRI_VOID }
+    }
+    if d.attrs.lock_populated {
+        return PRI_LOCKED
+    }
+    PRI_NORMAL
+}
+
+priv fn net_coord_seen(seen_hashes: Set<u64>, seen_list: Vec<BlockCoord>, c: BlockCoord) -> bool {
+    if !seen_hashes.contains(coord_hash(c)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < seen_list.len() {
+        if seen_list[i] == c { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn net_bfs_root(
+    w: SdWorld,
+    origin: BlockCoord,
+    root: BlockCoord,
+    range: i64,
+    recurse: bool,
+    mut seen_h: Set<u64>,
+    mut seen_list: Vec<BlockCoord>,
+    mut out_drawers: Vec<BlockCoord>,
+    mut out_ios: Vec<BlockCoord>,
+) {
+    if root.dim != origin.dim || net_coord_seen(seen_h, seen_list, root) {
+        return
+    }
+    let queue: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let _ = seen_h.insert(coord_hash(root))
+    seen_list.push(root)
+    queue.push(root)
+    let head: u64 = 0u64
+    while head < queue.len() && seen_list.len() <= MAX_NETWORK_NODES {
+        let cur: BlockCoord = queue[head]
+        head += 1u64
+        if cur.chebyshev(origin) > range {
+            continue
+        }
+        let is_net: bool = false
+        if w.find_drawer(cur) is .Some(di) {
+            let rb: ControllerBinding = w.drawers[di].upgrades.remote_binding
+            // Skip drawers explicitly hard-bound to a DIFFERENT controller.
+            if rb.valid && rb.pos != origin {
+                continue
+            }
+            out_drawers.push(cur)
+            is_net = true
+        } else if w.find_io(cur).is_some() {
+            out_ios.push(cur)
+            is_net = true
+        } else if w.find_trim(cur).is_some() || cur == origin {
+            is_net = true
+        }
+        if !is_net || !recurse {
+            continue
+        }
+        let f: u8 = 0u8
+        while f < 6u8 {
+            let nb: BlockCoord = cur.offset(f)
+            if nb.chebyshev(origin) <= range && !net_coord_seen(seen_h, seen_list, nb) {
+                if w.is_networked_at(nb) {
+                    if seen_list.len() < MAX_NETWORK_NODES {
+                        let _ = seen_h.insert(coord_hash(nb))
+                        seen_list.push(nb)
+                        queue.push(nb)
+                    }
+                }
+            }
+            f += 1u8
+        }
+    }
+}
+
+priv fn net_slot_before(a: NetSlotRef, b: NetSlotRef) -> bool {
+    // Higher priority key group (+2 before 0 before -2) first.
+    if a.prio_group != b.prio_group {
+        return a.prio_group > b.prio_group
+    }
+    // Lower PRI_* bucket (locked < normal < locked_void < void < empty) first.
+    if a.prio_bucket != b.prio_bucket {
+        return a.prio_bucket < b.prio_bucket
+    }
+    if a.pos.x != b.pos.x { return a.pos.x < b.pos.x }
+    if a.pos.y != b.pos.y { return a.pos.y < b.pos.y }
+    if a.pos.z != b.pos.z { return a.pos.z < b.pos.z }
+    a.slot < b.slot
+}
+
+/// Rebuilds the BFS network cache and priority-sorted slot list for controller `ci`.
+pub fn SdWorld.refresh_controller(mut w: SdWorld, ci: u64, cfg: SdConfig) {
+    if ci >= w.controllers.len() {
+        return
+    }
+    let origin: BlockCoord = w.controllers[ci].pos
+    let global_r: i64 = if cfg.controller_range < 1i32 { 1i64 } else { cfg.controller_range.to_i64() }
+    let rem_r: i64 = if cfg.remote_max_range > 0i32 && cfg.remote_max_range.to_i64() < global_r {
+        cfg.remote_max_range.to_i64()
+    } else {
+        global_r
+    }
+    let grp_r: i64 = if cfg.remote_max_group_range > 0i32 && cfg.remote_max_group_range.to_i64() < global_r {
+        cfg.remote_max_group_range.to_i64()
+    } else {
+        global_r
+    }
+
+    let seen_h: Set<u64> = Set.new<u64>()
+    let seen_list: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let found_d: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let found_io: Vec<BlockCoord> = Vec.new<BlockCoord>()
+
+    net_bfs_root(w, origin, origin, global_r, true, mut seen_h, mut seen_list, mut found_d, mut found_io)
+
+    // Append remote-bound drawers (single or recursive group).
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        let d: DrawerNode = w.drawers[di]
+        if d.upgrades.has_remote && d.upgrades.remote_binding.valid && d.upgrades.remote_binding.pos == origin {
+            let rec: bool = d.upgrades.remote_is_group
+            let r: i64 = if rec { grp_r } else { rem_r }
+            net_bfs_root(w, origin, d.pos, r, rec, mut seen_h, mut seen_list, mut found_d, mut found_io)
+        }
+        di += 1u64
+    }
+
+    // Bind discovered Controller IO nodes to this controller.
+    let ii: u64 = 0u64
+    while ii < found_io.len() {
+        if w.find_io(found_io[ii]) is .Some(io_idx) {
+            w.ios[io_idx].bound = ControllerBinding { valid: true, pos: origin }
+        }
+        ii += 1u64
+    }
+
+    // Build and sort slot refs.
+    let slots: Vec<NetSlotRef> = Vec.new<NetSlotRef>()
+    let k: u64 = 0u64
+    while k < found_d.len() {
+        if w.find_drawer(found_d[k]) is .Some(idx) {
+            let d: DrawerNode = w.drawers[idx]
+            let sn: u8 = d.slot_count()
+            let s: u8 = 0u8
+            while s < sn {
+                slots.push(NetSlotRef {
+                    pos: d.pos,
+                    slot: s,
+                    prio_group: d.attrs.priority,
+                    prio_bucket: drawer_slot_priority_bucket(d, s.to_u64()),
+                })
+                s += 1u8
+            }
+        }
+        k += 1u64
+    }
+    slots.sort_by { a, b =>
+        if net_slot_before(a, b) {
+            Ordering.Less
+        } else if net_slot_before(b, a) {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    w.controllers[ci].drawers = move found_d
+    w.controllers[ci].ios = move found_io
+    w.controllers[ci].sorted_slots = move slots
+    w.controllers[ci].dirty = false
+}
+
+/// Resolves a controller index from either a `controller` or a bound `controller_io` pos.
+pub fn SdWorld.resolve_controller_at(mut w: SdWorld, pos: BlockCoord, cfg: SdConfig) -> Option<u64> {
+    if w.find_controller(pos) is .Some(ci) {
+        if w.controllers[ci].dirty { w.refresh_controller(ci, cfg) }
+        return .Some(ci)
+    }
+    let .Some(io_i) = w.find_io(pos) else { return .None }
+    if !w.ios[io_i].bound.valid {
+        // Refresh dirty controllers in the same dimension to discover this IO.
+        let c: u64 = 0u64
+        while c < w.controllers.len() {
+            if w.controllers[c].pos.dim == pos.dim && w.controllers[c].dirty {
+                w.refresh_controller(c, cfg)
+            }
+            c += 1u64
+        }
+    }
+    if !w.ios[io_i].bound.valid { return .None }
+    let cpos: BlockCoord = w.ios[io_i].bound.pos
+    let .Some(ci) = w.find_controller(cpos) else { return .None }
+    if w.controllers[ci].dirty { w.refresh_controller(ci, cfg) }
+    .Some(ci)
+}
+
+/// Rebalances all `balance_fill_upgrade` standard drawer slots holding `(item_hash, meta_id)`
+/// across controller `ci`'s network (exact sum conservation, skips suspended/vending/inaccessible).
+pub fn SdWorld.rebalance_network(
+    mut w: SdWorld,
+    ci: u64,
+    item_hash: u64,
+    meta_id: u32,
+    player: PlayerUuid,
+    cfg: SdConfig,
+) {
+    if ci >= w.controllers.len() || item_hash == 0u64 {
+        return
+    }
+    let refs: Vec<(u64, u64, i64)> = Vec.new<(u64, u64, i64)>()
+    let total: i64 = 0i64
+    let k: u64 = 0u64
+    while k < w.controllers[ci].drawers.len() {
+        let dp: BlockCoord = w.controllers[ci].drawers[k]
+        if w.find_drawer(dp) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if !d.is_compacting() && d.upgrades.has_balance && !d.upgrades.has_vending
+                && !d.attrs.suspended && (!player.valid || d.attrs.has_access(cfg, player))
+            {
+                let s: u64 = 0u64
+                while s < d.slot_count().to_u64() {
+                    let sl: DrawerSlot = d.slots[s]
+                    if !sl.missing && sl.item_hash == item_hash && sl.meta_id == meta_id {
+                        let cap: i64 = d.slot_max_capacity(s, cfg)
+                        refs.push((di, s, cap))
+                        total += sl.count
+                    }
+                    s += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+    if refs.len() <= 1u64 {
+        return
+    }
+    // Water-filling distribution respecting per-slot capacity (exact conservation!).
+    let n: u64 = refs.len()
+    let assigned: Vec<i64> = Vec.with_capacity<i64>(n)
+    let done: Vec<bool> = Vec.with_capacity<bool>(n)
+    let i: u64 = 0u64
+    while i < n {
+        assigned.push(0i64)
+        done.push(false)
+        i += 1u64
+    }
+    let rem_total: i64 = total
+    let rem_slots: u64 = n
+    while rem_slots > 0u64 {
+        let avg: i64 = rem_total / rem_slots.to_i64()
+        let capped_any: bool = false
+        let j: u64 = 0u64
+        while j < n {
+            if !done[j] {
+                let (_di, _s, cap): (u64, u64, i64) = refs[j]
+                if cap <= avg {
+                    assigned[j] = cap
+                    done[j] = true
+                    rem_total -= cap
+                    rem_slots -= 1u64
+                    capped_any = true
+                }
+            }
+            j += 1u64
+        }
+        if !capped_any {
+            let extra: i64 = rem_total - avg * rem_slots.to_i64()
+            let m: u64 = 0u64
+            while m < n {
+                if !done[m] {
+                    let (_di, _s, cap): (u64, u64, i64) = refs[m]
+                    let give: i64 = if extra > 0i64 && avg + 1i64 <= cap {
+                        extra -= 1i64
+                        avg + 1i64
+                    } else {
+                        avg
+                    }
+                    assigned[m] = give
+                    done[m] = true
+                }
+                m += 1u64
+            }
+            break
+        }
+    }
+    let w_i: u64 = 0u64
+    while w_i < n {
+        let (di, s, _cap): (u64, u64, i64) = refs[w_i]
+        let v: i64 = assigned[w_i]
+        w.drawers[di].slots[s].count = v
+        if v == 0i64 && !w.drawers[di].attrs.lock_populated {
+            w.drawers[di].slots[s] = DrawerSlot.empty()
+        }
+        w_i += 1u64
+    }
+}
+
+/// Inserts `stack` into controller `ci`'s network in exact priority order.
+/// When `check_owner` is `true`, skips drawers owned by another player.
+/// When `is_automation` is `true`, skips `suspended` drawers.
+pub fn SdWorld.controller_insert(
+    mut w: SdWorld,
+    ci: u64,
+    stack: SdStack,
+    allow_empty: bool,
+    player: PlayerUuid,
+    check_owner: bool,
+    is_automation: bool,
+    simulate: bool,
+    cfg: SdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    comp_reg: CompTierRegistry,
+    is_filled_drawer_meta: bool,
+) -> InsertResult {
+    if ci >= w.controllers.len() || stack.is_empty() {
+        return InsertResult.zero()
+    }
+    if w.controllers[ci].dirty {
+        w.refresh_controller(ci, cfg)
+    }
+    let rem: SdStack = stack
+    let tot_acc: i64 = 0i64
+    let tot_st: i64 = 0i64
+    let tot_vd: i64 = 0i64
+    let touched_balance: bool = false
+    let re_sort: bool = false
+
+    // Pass 0: existing matching slots (respecting priority group + bucket).
+    // Pass 1: empty slots if `allow_empty`.
+    let pass: u8 = 0u8
+    let max_pass: u8 = if allow_empty { 2u8 } else { 1u8 }
+    while pass < max_pass && rem.count > 0i64 {
+        let sn: u64 = w.controllers[ci].sorted_slots.len()
+        let i: u64 = 0u64
+        while i < sn && rem.count > 0i64 {
+            let sr: NetSlotRef = w.controllers[ci].sorted_slots[i]
+            if w.find_drawer(sr.pos) is .Some(di) {
+                let d: DrawerNode = w.drawers[di]
+                if (!check_owner || d.attrs.has_access(cfg, player))
+                    && (!is_automation || !d.attrs.suspended)
+                {
+                    let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(sr.slot.to_u64())
+                    let want_slot: bool = if pass == 0u8 {
+                        ph != 0u64 && (
+                            (ph == rem.item_hash && pm == rem.meta_id)
+                            || (d.upgrades.has_conversion && pm == 0u32 && rem.meta_id == 0u32 && items_equiv_config(cfg, ph, rem.item_hash))
+                        )
+                    } else {
+                        ph == 0u64 && (!d.is_compacting() || sr.slot == 0u8)
+                    }
+                    if want_slot {
+                        let conv: bool = pass == 0u8 && ph != rem.item_hash
+                        let r: InsertResult = d.insert_slot(
+                            sr.slot.to_u64(), rem, pass == 1u8, conv, simulate,
+                            cfg, ids, ic, comp_reg, is_filled_drawer_meta,
+                        )
+                        if r.accepted > 0i64 {
+                            if !simulate {
+                                w.drawers[di] = d
+                                if d.upgrades.has_balance && !d.attrs.suspended {
+                                    touched_balance = true
+                                }
+                                if pass == 1u8 {
+                                    re_sort = true
+                                }
+                            }
+                            tot_acc += r.accepted
+                            tot_st += r.stored
+                            tot_vd += r.voided
+                            rem.count -= r.accepted
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+        pass += 1u8
+    }
+    if !simulate && tot_acc > 0i64 {
+        if touched_balance {
+            w.rebalance_network(ci, stack.item_hash, stack.meta_id, if check_owner { player } else { PlayerUuid.none() }, cfg)
+        }
+        if re_sort {
+            w.controllers[ci].dirty = true
+        }
+        w.revision += 1u64
+    }
+    InsertResult { accepted: tot_acc, stored: tot_st, voided: tot_vd }
+}
+
+/// Extracts up to `max_amount` of `(item_hash, meta_id)` from controller `ci`'s network.
+pub fn SdWorld.controller_extract(
+    mut w: SdWorld,
+    ci: u64,
+    item_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+    is_automation: bool,
+    simulate: bool,
+    cfg: SdConfig,
+) -> SdStack {
+    if ci >= w.controllers.len() || item_hash == 0u64 || max_amount <= 0i64 {
+        return SdStack.empty()
+    }
+    if w.controllers[ci].dirty {
+        w.refresh_controller(ci, cfg)
+    }
+    let want: i64 = if max_amount > SD_I32_MAX { SD_I32_MAX } else { max_amount }
+    let got: i64 = 0i64
+    let ms: u16 = 64u16
+    let sn: u64 = w.controllers[ci].sorted_slots.len()
+    let i: u64 = 0u64
+    while i < sn && got < want {
+        let sr: NetSlotRef = w.controllers[ci].sorted_slots[i]
+        if w.find_drawer(sr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if !is_automation || !d.attrs.suspended {
+                let (ph, pm, pms): (u64, u32, u16) = d.slot_proto(sr.slot.to_u64())
+                if ph == item_hash && pm == meta_id {
+                    let st: SdStack = d.extract_slot(sr.slot.to_u64(), want - got, simulate)
+                    if !st.is_empty() {
+                        ms = pms
+                        got += st.count
+                        if !simulate {
+                            w.drawers[di] = d
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !simulate && got > 0i64 {
+        w.revision += 1u64
+    }
+    SdStack.new(item_hash, meta_id, ms, got)
+}
+
+/// Toggles a network-wide key attribute across all accessible drawers connected to
+/// controller `ci` (matches upstream `BlockController.toggle` / `GroupAttributeController`:
+/// if any accessible drawer has the attribute off, turns all on; otherwise turns all off).
+pub fn SdWorld.controller_toggle_key(
+    mut w: SdWorld,
+    ci: u64,
+    key: KeyKind,
+    player: PlayerUuid,
+    cfg: SdConfig,
+) -> bool {
+    if ci >= w.controllers.len() || !cfg.is_key_enabled(key) {
+        return false
+    }
+    if w.controllers[ci].dirty {
+        w.refresh_controller(ci, cfg)
+    }
+    let dn: u64 = w.controllers[ci].drawers.len()
+    if key == .PersonalUnlock {
+        let i: u64 = 0u64
+        while i < dn {
+            let dp: BlockCoord = w.controllers[ci].drawers[i]
+            if w.find_drawer(dp) is .Some(di) {
+                w.drawers[di].attrs.owner = PlayerUuid.none()
+                w.drawers[di].attrs.security_provider = SEC_DEFAULT
+            }
+            i += 1u64
+        }
+        w.revision += 1u64
+        return true
+    }
+    if key == .Personal || key == .PersonalCofh || key == .PersonalFtb {
+        if !player.valid { return false }
+        let prov: u8 = match key {
+            .PersonalCofh => SEC_COFH,
+            .PersonalFtb => SEC_FTB,
+            _ => SEC_DEFAULT,
+        }
+        let any_unclaimed: bool = false
+        let i: u64 = 0u64
+        while i < dn {
+            let dp: BlockCoord = w.controllers[ci].drawers[i]
+            if w.find_drawer(dp) is .Some(di) {
+                if !w.drawers[di].attrs.owner.valid {
+                    any_unclaimed = true
+                }
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < dn {
+            let dp: BlockCoord = w.controllers[ci].drawers[j]
+            if w.find_drawer(dp) is .Some(di) {
+                if any_unclaimed {
+                    if !w.drawers[di].attrs.owner.valid {
+                        w.drawers[di].attrs.owner = player
+                        w.drawers[di].attrs.security_provider = prov
+                    }
+                } else if w.drawers[di].attrs.has_ownership(cfg, player) {
+                    w.drawers[di].attrs.owner = PlayerUuid.none()
+                    w.drawers[di].attrs.security_provider = SEC_DEFAULT
+                }
+            }
+            j += 1u64
+        }
+        w.revision += 1u64
+        return true
+    }
+
+    if key != .Drawer && key != .Quantify && key != .Shroud && key != .Suspend {
+        return false
+    }
+    // Check whether all accessible drawers currently have the flag enabled.
+    let all_on: bool = true
+    let any_seen: bool = false
+    let i: u64 = 0u64
+    while i < dn {
+        let dp: BlockCoord = w.controllers[ci].drawers[i]
+        if w.find_drawer(dp) is .Some(di) {
+            let a: DrawerAttrs = w.drawers[di].attrs
+            if a.has_access(cfg, player) {
+                any_seen = true
+                let cur: bool = match key {
+                    .Drawer => a.lock_populated,
+                    .Quantify => a.show_quantity,
+                    .Shroud => a.concealed,
+                    .Suspend => a.suspended,
+                    _ => false,
+                }
+                if !cur { all_on = false }
+            }
+        }
+        i += 1u64
+    }
+    if !any_seen {
+        return true
+    }
+    let target: bool = !all_on
+    let j: u64 = 0u64
+    while j < dn {
+        let dp: BlockCoord = w.controllers[ci].drawers[j]
+        if w.find_drawer(dp) is .Some(di) {
+            if w.drawers[di].attrs.has_access(cfg, player) {
+                match key {
+                    .Drawer => {
+                        w.drawers[di].attrs.lock_populated = target
+                        w.drawers[di].attrs.lock_empty = target
+                        if !target { w.drawers[di].prune_empty_unlocked() }
+                    }
+                    .Quantify => w.drawers[di].attrs.show_quantity = target,
+                    .Shroud => w.drawers[di].attrs.concealed = target,
+                    .Suspend => w.drawers[di].attrs.suspended = target,
+                    _ => {}
+                }
+            }
+        }
+        j += 1u64
+    }
+    w.controllers[ci].dirty = true
+    w.revision += 1u64
+    true
+}
+
+/// Pure result of a left-click (extract) on a drawer front face.
+@derive(Copy, Eq)
+pub struct LeftClickOutcome {
+    /// True when the host should cancel the block attack / Creative break.
+    pub cancel_break: bool
+    /// Extracted stack to give to the player (or drop if inventory is full).
+    pub extracted: SdStack
+}
+
+/// Evaluates a left-click on drawer `d` at exact block-local `(hx, hy, hz)`.
+/// Ready to be invoked directly from `on_block_attack` once `GAP-1` lands.
+@budget(max_heap_allocs: 0)
+pub fn drawer_left_click_extract(
+    mut d: DrawerNode,
+    hit_face: u8,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    sneaking: bool,
+    prefs: PlayerPrefs,
+    player: PlayerUuid,
+    now_tick: u64,
+    cfg: SdConfig,
+) -> LeftClickOutcome {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    let slot: i32 = face_slot_from_hit(sp.kind, sp.slots, d.facing, hit_face, hx, hy, hz)
+    if slot < 0i32 {
+        return LeftClickOutcome { cancel_break: false, extracted: SdStack.empty() }
+    }
+    // 1-tick per-player debounce matching upstream `FaceSlotBlock.leftAction`.
+    if player.valid && d.last_left_player == player && now_tick >= d.last_left_tick && now_tick - d.last_left_tick <= 1u64 {
+        return LeftClickOutcome { cancel_break: true, extracted: SdStack.empty() }
+    }
+    d.last_left_tick = now_tick
+    d.last_left_player = player
+    if !d.attrs.has_access(cfg, player) {
+        return LeftClickOutcome { cancel_break: true, extracted: SdStack.empty() }
+    }
+    let su: u64 = slot.to_u64()
+    let (ph, _pm, pms): (u64, u32, u16) = d.slot_proto(su)
+    if ph == 0u64 {
+        // Empty front slot: cancel Creative instant-break on front face slot, extract nothing.
+        return LeftClickOutcome { cancel_break: true, extracted: SdStack.empty() }
+    }
+    let alt: bool = prefs.invert_shift != sneaking
+    let want: i64 = if alt { pms.to_i64() } else { 1i64 }
+    let out: SdStack = d.extract_slot(su, want, false)
+    LeftClickOutcome { cancel_break: true, extracted: out }
+}
+
+/// Returns `true` when `a` and `b` belong to the same configured `itemEquivalenceGroups`.
+@budget(max_heap_allocs: 0)
+pub fn items_equiv_config(cfg: SdConfig, a: u64, b: u64) -> bool {
+    if a == 0u64 || b == 0u64 { return false }
+    if a == b { return true }
+    let gi: u64 = 0u64
+    while gi < cfg.conv_equiv_groups.len() {
+        let has_a: bool = false
+        let has_b: bool = false
+        let ei: u64 = 0u64
+        while ei < cfg.conv_equiv_groups[gi].len() {
+            let v: u64 = cfg.conv_equiv_groups[gi][ei]
+            if v == a { has_a = true }
+            if v == b { has_b = true }
+            ei += 1u64
+        }
+        if has_a && has_b { return true }
+        gi += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `a` and `b` are equivalent under `ConversionUpgrade` rules
+/// (either `itemEquivalenceGroups` or a shared allowed, non-denied `Data.tag_has` tag).
+pub fn items_equiv_live(cfg: SdConfig, a: u64, b: u64) -> bool needs { marrow.Data } {
+    if items_equiv_config(cfg, a, b) {
+        return true
+    }
+    if a == 0u64 || b == 0u64 || !cfg.enable_conversion {
+        return false
+    }
+    let ka: resource.ResourceKey = resource.key_from_bits(a)
+    let kb: resource.ResourceKey = resource.key_from_bits(b)
+    let i: u64 = 0u64
+    while i < cfg.conv_tag_allow.len() {
+        let th: u64 = cfg.conv_tag_allow[i]
+        if !cfg.conv_tag_deny.contains(th) {
+            if marrow.Data.tag_has(th, ka) && marrow.Data.tag_has(th, kb) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

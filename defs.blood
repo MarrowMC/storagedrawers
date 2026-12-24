@@ -1,0 +1,228 @@
+namespace storagedrawers
+
+// Declarative `MCNT` content registration harvested automatically by
+// `marrow fuse --compile` via `pub fn register_content`.
+
+priv fn def_reg_msh2_all(
+    mut pack: content.ContentPackBuilder,
+    path: str,
+    state_key: u16,
+    boxes: [content.QuarterBox],
+) {
+    let _ = pack.set_block_shape_msh2_channel(SD_NS, path, state_key, content.MSH2_CH_OUTLINE, boxes)
+    let _ = pack.set_block_shape_msh2_channel(SD_NS, path, state_key, content.MSH2_CH_COLLISION, boxes)
+    let _ = pack.set_block_shape_msh2_channel(SD_NS, path, state_key, content.MSH2_CH_RAYCAST, boxes)
+}
+
+priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
+    let hardness: f32 = if sp.kind == .KeyButton {
+        0.5f32
+    } else if sp.stone {
+        4.0f32
+    } else {
+        3.0f32
+    }
+    let blast: f32 = if sp.kind == .KeyButton {
+        0.5f32
+    } else if sp.stone {
+        5.0f32
+    } else {
+        4.0f32
+    }
+    let tool: u16 = if sp.kind == .KeyButton {
+        0u16
+    } else if sp.stone {
+        content.TOOL_PICKAXE
+    } else {
+        content.TOOL_AXE
+    }
+    let render_layer: u8 = if sp.kind == .KeyButton || sp.framed {
+        content.RENDER_CUTOUT
+    } else {
+        content.RENDER_SOLID
+    }
+    let flags: u32 = match sp.kind {
+        .StandardDrawer => content.BLK_SUB_BOX_SHAPE,
+        .CompactingDrawer => content.BLK_SUB_BOX_SHAPE,
+        .Trim => if sp.framed { 0u32 } else { content.BLK_OPAQUE | content.BLK_TICKLESS },
+        .Controller => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
+        .ControllerIo => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
+        .FramingTable => content.BLK_SUB_BOX_SHAPE,
+        .KeyButton => content.BLK_SUB_BOX_SHAPE | content.BLK_FACE_CLICKED | content.BLK_NO_COLLISION,
+    }
+    let state_bits: u16 = match sp.kind {
+        .StandardDrawer => content.STATE_FACING,
+        .CompactingDrawer => content.STATE_FACING | content.STATE_TIER,
+        .Controller => content.STATE_FACING,
+        .FramingTable => content.STATE_FACING | content.STATE_ACTIVE,
+        .KeyButton => content.STATE_FACING_6 | content.STATE_POWERED,
+        .Trim => 0u16,
+        .ControllerIo => 0u16,
+    }
+    let map_color: u32 = if sp.stone { 0xFF70_7070u32 } else { 0xFF8F_7748u32 }
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: hardness,
+        blast_res: blast,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: tool,
+        render_layer: render_layer,
+        flags: flags,
+        state_bits: state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn def_make_item(max_stack: u16, category: u8, hidden: bool, block_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: 0u32,
+        block_id: block_id,
+        model_id: 0u32,
+        tab_id: if hidden { content.CREATIVE_TAB_HIDDEN } else { content.CREATIVE_TAB_UNASSIGNED },
+    }
+}
+
+priv fn def_register_block_shapes(mut pack: content.ContentPackBuilder, path: str, sp: BlockSpec) {
+    if sp.kind == .StandardDrawer || sp.kind == .CompactingDrawer {
+        if sp.half {
+            let dn: [content.QuarterBox; 1] = half_drawer_box(content.FACE_NORTH)
+            def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
+            let f: u8 = 2u8
+            while f <= 5u8 {
+                let bx: [content.QuarterBox; 1] = half_drawer_box(f)
+                def_reg_msh2_all(mut pack, path, f.to_u16(), bx)
+                f += 1u8
+            }
+        } else {
+            let dn: [content.QuarterBox; 5] = full_drawer_boxes(content.FACE_NORTH)
+            def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
+            let f: u8 = 2u8
+            while f <= 5u8 {
+                let bx: [content.QuarterBox; 5] = full_drawer_boxes(f)
+                def_reg_msh2_all(mut pack, path, f.to_u16(), bx)
+                f += 1u8
+            }
+        }
+        return
+    }
+    if sp.kind == .FramingTable {
+        // MarrowBlock.stateKeyFor packs HORIZONTAL_FACING (3 bits) then ACTIVE (bit 3).
+        let dn: [content.QuarterBox; 2] = framing_table_boxes(content.FACE_NORTH, false)
+        def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
+        let f: u8 = 2u8
+        while f <= 5u8 {
+            let br: [content.QuarterBox; 2] = framing_table_boxes(f, false)
+            let bl: [content.QuarterBox; 2] = framing_table_boxes(f, true)
+            def_reg_msh2_all(mut pack, path, f.to_u16(), br)
+            def_reg_msh2_all(mut pack, path, f.to_u16() | 8u16, bl)
+            f += 1u8
+        }
+        return
+    }
+    if sp.kind == .KeyButton {
+        // MarrowBlock.stateKeyFor packs FACING (3 bits) then POWERED (bit 3).
+        let dn: [content.QuarterBox; 1] = keybutton_box(content.FACE_SOUTH, false)
+        def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
+        let f: u8 = 0u8
+        while f < 6u8 {
+            let bo: [content.QuarterBox; 1] = keybutton_box(f, false)
+            let bp: [content.QuarterBox; 1] = keybutton_box(f, true)
+            def_reg_msh2_all(mut pack, path, f.to_u16(), bo)
+            def_reg_msh2_all(mut pack, path, f.to_u16() | 8u16, bp)
+            f += 1u8
+        }
+    }
+}
+
+/// Registers all 107 Storage Drawers blocks, their exact `MSH2` voxel shapes,
+/// all 166 items (107 block items + 59 standalone items), and the
+/// `storagedrawers:storagedrawers` creative tab (linked strictly by `id_hash`).
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        title_off: 0u32,
+        title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+        sort_order: 0u16,
+        flags: 0u16,
+    }
+    pack.add_creative_tab_with_icon(
+        SD_NS,
+        SD_TAB_PATH,
+        SD_TAB_TITLE_KEY,
+        tab_def,
+        SD_NS,
+        SD_TAB_ICON_PATH,
+    )
+
+    // Register 59 standalone items first (matching upstream creative tab ordering).
+    let j: u32 = 0u32
+    while j < SD_STANDALONE_ITEM_COUNT {
+        let sp: StandaloneSpec = standalone_item_spec(j)
+        let path: str = standalone_item_path(j)
+        let cat: u8 = match sp.kind {
+            .Upgrade => content.ITEM_UPGRADE,
+            .Key => content.ITEM_TOOL,
+            .Keyring => content.ITEM_TOOL,
+            _ => content.ITEM_PLAIN,
+        }
+        let idef: content.ItemDef = def_make_item(sp.max_stack, cat, sp.hidden, 0u32)
+        if sp.hidden {
+            pack.add_item(SD_NS, path, idef)
+        } else {
+            pack.add_item_in_tab(SD_NS, path, idef, SD_NS, SD_TAB_PATH)
+        }
+        j += 1u32
+    }
+
+    // Register 107 blocks + MSH2 shapes + 107 matching block items.
+    let i: u32 = 0u32
+    while i < SD_BLOCK_COUNT {
+        let sp: BlockSpec = block_spec(i)
+        let path: str = block_path(i)
+        let bdef: content.BlockDef = def_make_block(sp)
+        pack.add_block(SD_NS, path, bdef)
+        def_register_block_shapes(mut pack, path, sp)
+
+        let idef: content.ItemDef = def_make_item(64u16, content.ITEM_BLOCK_ITEM, sp.framed, i + 1u32)
+        if sp.framed {
+            pack.add_item(SD_NS, path, idef)
+        } else {
+            pack.add_item_in_tab(SD_NS, path, idef, SD_NS, SD_TAB_PATH)
+        }
+        i += 1u32
+    }
+}
+
+/// Builds and validates the serialized `MCNT` content pack bytes for unit tests.
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

@@ -1,0 +1,146 @@
+namespace storagedrawers
+
+// Unit & property tests for `network.blood` (controller BFS, remote upgrades,
+// priority sorting, balance-fill, group key toggles, controller IO) and
+// `recipes.blood` (all 5 custom stateful crafting recipes).
+
+test "sd_controller_bfs_remote_priority_balance_and_keys" {
+    let cfg: SdConfig = SdConfig.defaults()
+    cfg.controller_range = 10i32
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let w: SdWorld = SdWorld.new()
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let alice: PlayerUuid = PlayerUuid.of(1u64, 1u64)
+    let bob: PlayerUuid = PlayerUuid.of(2u64, 2u64)
+
+    let cp: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    w.put_controller(ControllerNode.new(cp, BLK_CONTROLLER, content.FACE_SOUTH))
+    // Bridge via trim and controller_io to two drawers.
+    w.put_trim(TrimNode { pos: BlockCoord.new(0i32, 1i32, 64i32, 0i32), block_idx: BLK_WOOD_TRIM_BASE, frame: FrameData.empty() })
+    let io_p: BlockCoord = BlockCoord.new(0i32, 2i32, 64i32, 0i32)
+    w.put_io(ControllerIoNode { pos: io_p, block_idx: BLK_CONTROLLER_IO, frame: FrameData.empty(), bound: ControllerBinding.empty() })
+
+    let p_low: BlockCoord = BlockCoord.new(0i32, 3i32, 64i32, 0i32)
+    let d_low: DrawerNode = DrawerNode.new(p_low, 0u32, content.FACE_SOUTH, cfg)
+    let _ = d_low.insert_slot(0u64, SdStack.new(stone, 0u32, 64u16, 10i64), true, false, false, cfg, ids, ic, cr, false)
+    d_low.attrs.priority = -1i8
+    w.put_drawer(d_low)
+
+    // Disconnected remote-group drawer at x=8 (within range 10) + its neighbor at x=9 (in) + x=11 (OUT of range!).
+    let p_rem: BlockCoord = BlockCoord.new(0i32, 8i32, 64i32, 0i32)
+    let d_rem: DrawerNode = DrawerNode.new(p_rem, 0u32, content.FACE_SOUTH, cfg)
+    assert d_rem.add_upgrade(UpgradeEntry {
+        kind: .RemoteGroupBound, meta_id: 0u32,
+        binding: ControllerBinding { valid: true, pos: cp },
+    }, cfg) == .Added
+    let _ = d_rem.insert_slot(0u64, SdStack.new(stone, 0u32, 64u16, 5i64), true, false, false, cfg, ids, ic, cr, false)
+    d_rem.attrs.priority = 2i8
+    w.put_drawer(d_rem)
+
+    let p_rem_nb: BlockCoord = BlockCoord.new(0i32, 9i32, 64i32, 0i32)
+    let d_nb: DrawerNode = DrawerNode.new(p_rem_nb, 0u32, content.FACE_SOUTH, cfg)
+    assert d_nb.apply_key(.Personal, bob, cfg) // Owned by Bob!
+    w.put_drawer(d_nb)
+
+    let p_far: BlockCoord = BlockCoord.new(0i32, 11i32, 64i32, 0i32)
+    w.put_trim(TrimNode { pos: BlockCoord.new(0i32, 10i32, 64i32, 0i32), block_idx: BLK_WOOD_TRIM_BASE, frame: FrameData.empty() })
+    w.put_drawer(DrawerNode.new(p_far, 0u32, content.FACE_SOUTH, cfg))
+
+    // Resolve via Controller IO and verify BFS found exactly 3 drawers (not x=11).
+    let .Some(ci) = w.resolve_controller_at(io_p, cfg) else { assert false; return }
+    assert w.controllers[ci].drawers.len() == 3u64
+
+    // Insert 20 stone: must route to p_rem (priority +2) before p_low (priority -1).
+    let ins: InsertResult = w.controller_insert(ci, SdStack.new(stone, 0u32, 64u16, 20i64), false, alice, true, false, false, cfg, ids, ic, cr, false)
+    assert ins.stored == 20i64
+    let .Some(ri) = w.find_drawer(p_rem) else { assert false; return }
+    let .Some(li) = w.find_drawer(p_low) else { assert false; return }
+    assert w.drawers[ri].slot_stored_count(0u64) == 25i64
+    assert w.drawers[li].slot_stored_count(0u64) == 10i64
+
+    // Group lock toggle by Alice locks p_low & p_rem, but does NOT touch Bob's p_rem_nb!
+    assert w.controller_toggle_key(ci, .Drawer, alice, cfg)
+    let .Some(ni) = w.find_drawer(p_rem_nb) else { assert false; return }
+    assert w.drawers[ri].attrs.lock_populated
+    assert w.drawers[li].attrs.lock_populated
+    assert !w.drawers[ni].attrs.lock_populated
+
+    // Balance-fill across network with unequal capacities (one_stack = 64 vs 2048).
+    assert w.drawers[li].add_upgrade(UpgradeEntry { kind: .BalanceFill, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg) == .Added
+    assert w.drawers[li].add_upgrade(UpgradeEntry { kind: .OneStack, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg) == .Added
+    assert w.drawers[ri].add_upgrade(UpgradeEntry { kind: .BalanceFill, meta_id: 0u32, binding: ControllerBinding.empty() }, cfg) == .Added
+    let ins2: InsertResult = w.controller_insert(ci, SdStack.new(stone, 0u32, 64u16, 165i64), false, alice, true, false, false, cfg, ids, ic, cr, false)
+    assert ins2.stored == 165i64 // total = 25 + 10 + 165 = 200 -> capped 64 + 136 = 200!
+    assert w.drawers[li].slot_stored_count(0u64) == 64i64
+    assert w.drawers[ri].slot_stored_count(0u64) == 136i64
+
+    // Removing controller unbinds remote upgrade and controller IO.
+    assert w.remove_controller(cp, cfg) is .Some(_)
+    let .Some(ri2) = w.find_drawer(p_rem) else { assert false; return }
+    assert !w.drawers[ri2].upgrades.remote_binding.valid
+    let .Some(ioi) = w.find_io(io_p) else { assert false; return }
+    assert !w.ios[ioi].bound.valid
+}
+
+test "sd_all_five_custom_crafting_recipes" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let meta: SdMetaStore = SdMetaStore.new()
+    let e: SdStack = SdStack.empty()
+    let nug: SdStack = SdStack.new(content.id_hash_full("minecraft:iron_nugget"), 0u32, 64u16, 1i64)
+    let pearl: SdStack = SdStack.new(content.id_hash_full("minecraft:ender_pearl"), 0u32, 16u16, 1i64)
+
+    // 1. keyring: 4 iron nuggets around drawer_key.
+    let dk: SdStack = SdStack.new(ids.item_hash(30u32), 0u32, 64u16, 1i64)
+    let g1: [SdStack; 9] = [e, nug, e, nug, dk, nug, e, nug, e]
+    let .Some(r1) = match_custom_recipe(3u32, 3u32, g1, ids, meta, cfg, false) else { assert false; return }
+    assert r1.item_hash == ids.item_hash(keyring_item_idx_for_key(.Drawer))
+    match r1.payload {
+        .Keyring { data } => assert data.len == 1u8 && data.active_key() == .Drawer,
+        _ => assert false,
+    }
+
+    // 2. remote_group_upgrade preserving ControllerBinding.
+    let bd: ControllerBinding = ControllerBinding { valid: true, pos: BlockCoord.new(-1i32, 12i32, 70i32, -34i32) }
+    let bmid: u32 = meta.intern_binding(bd)
+    let rb: SdStack = SdStack.new(ids.item_hash(ITM_REMOTE_BOUND), bmid, 64u16, 1i64)
+    let g2: [SdStack; 3] = [pearl, rb, pearl]
+    let .Some(r2) = match_custom_recipe(3u32, 1u32, g2, ids, meta, cfg, false) else { assert false; return }
+    assert r2.item_hash == ids.item_hash(ITM_REMOTE_GROUP_BOUND)
+    match r2.payload {
+        .Binding { binding } => assert binding == bd,
+        _ => assert false,
+    }
+
+    // 3. personal_key_cycle: off standalone, cycles when FTB provider present.
+    let pk: SdStack = SdStack.new(ids.item_hash(33u32), 0u32, 64u16, 1i64)
+    assert match_custom_recipe(1u32, 1u32, [pk], ids, meta, cfg, false) is .None
+    let .Some(r3) = match_custom_recipe(1u32, 1u32, [pk], ids, meta, cfg, true) else { assert false; return }
+    assert r3.item_hash == ids.item_hash(35u32)
+
+    // 4. add_upgrade (preserves contents, rejects one_stack_upgrade).
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 0i32, 0i32), 0u32, content.FACE_NORTH, cfg)
+    d.slots[0u64] = DrawerSlot { item_hash: content.id_hash_full("minecraft:dirt"), meta_id: 0u32, max_stack: 64u16, count: 500i64, missing: false }
+    let dmid: u32 = meta.intern_drawer(d)
+    let ds: SdStack = SdStack.new(ids.block_hash(0u32), dmid, 1u16, 1i64)
+    let obs: SdStack = SdStack.new(ids.item_hash(0u32), 0u32, 64u16, 1i64)
+    let one: SdStack = SdStack.new(ids.item_hash(7u32), 0u32, 64u16, 1i64)
+    let .Some(r4) = match_custom_recipe(2u32, 1u32, [ds, obs], ids, meta, cfg, false) else { assert false; return }
+    match r4.payload {
+        .Drawer { node } => assert node.upgrades.storage_mult == 2i64 && node.slots[0u64].count == 500i64,
+        _ => assert false,
+    }
+    assert match_custom_recipe(2u32, 1u32, [ds, one], ids, meta, cfg, false) is .None
+
+    // 5. add_detached_upgrade.
+    let dd: DetachedDrawerData = DetachedDrawerData { item_hash: content.id_hash_full("minecraft:dirt"), meta_id: 0u32, max_stack: 64u16, count: 120i64, stack_limit: 32i64, is_heavy: false }
+    let ddmid: u32 = meta.intern_detached(dd)
+    let dds: SdStack = SdStack.new(ids.item_hash(ITM_DETACHED_FULL), ddmid, 1u16, 1i64)
+    let .Some(r5) = match_custom_recipe(2u32, 1u32, [dds, obs], ids, meta, cfg, false) else { assert false; return }
+    match r5.payload {
+        .Detached { data } => assert data.stack_limit == 64i64 && data.count == 120i64,
+        _ => assert false,
+    }
+}

@@ -1,0 +1,279 @@
+namespace storagedrawers
+
+// Pure-Blood implementations of all 5 upstream stateful `RecipeSerializer`s
+// (`add_upgrade`, `add_detached_upgrade`, `keyring`, `remote_group_upgrade`,
+// `personal_key_cycle`), ready to bind to Marrow's runtime craft hook (`GAP-6`).
+
+/// Decoded crafting-grid output carrying optional mod component payload.
+@derive(Copy, Eq)
+pub enum CustomCraftPayload {
+    /// Plain output (no custom component).
+    None
+    /// Serialized drawer node (`add_upgrade`).
+    Drawer { pub node: DrawerNode }
+    /// Serialized detached drawer (`add_detached_upgrade`).
+    Detached { pub data: DetachedDrawerData }
+    /// Serialized keyring (`keyring`).
+    Keyring { pub data: KeyringData }
+    /// Serialized controller binding (`remote_group_upgrade`).
+    Binding { pub binding: ControllerBinding }
+}
+
+/// Result of assembling one of the 5 Storage Drawers custom crafting recipes.
+@derive(Copy, Eq)
+pub struct CustomCraftResult {
+    /// Output item canonical `xxh64`.
+    pub item_hash: u64
+    /// Output count (always `1`).
+    pub count: i64
+    /// Component payload to intern via `SdMetaStore`.
+    pub payload: CustomCraftPayload
+}
+
+/// Evaluates all 5 Storage Drawers custom crafting recipes against a `width x height`
+/// (`1..=3` each) row-major grid of `SdStack`s.
+pub fn match_custom_recipe(
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    meta: SdMetaStore,
+    cfg: SdConfig,
+    has_ftb_provider: bool,
+) -> Option<CustomCraftResult> {
+    if width == 0u32 || height == 0u32 || width > 3u32 || height > 3u32 {
+        return .None
+    }
+    if grid.len() < (width * height).to_u64() {
+        return .None
+    }
+    if rec_match_keyring(width, height, grid, ids) is .Some(r) { return .Some(r) }
+    if rec_match_remote_group(width, height, grid, ids, meta) is .Some(r) { return .Some(r) }
+    if rec_match_personal_cycle(width, height, grid, ids, has_ftb_provider) is .Some(r) { return .Some(r) }
+    if rec_match_add_upgrade(width, height, grid, ids, meta, cfg) is .Some(r) { return .Some(r) }
+    if rec_match_add_detached_upgrade(width, height, grid, ids, meta, cfg) is .Some(r) { return .Some(r) }
+    .None
+}
+
+priv fn rec_match_keyring(width: u32, height: u32, grid: [SdStack], ids: IdCatalog) -> Option<CustomCraftResult> {
+    // Exact 3x3 pattern: " X ", "X#X", " X " where X = iron_nugget, # = any ItemKey.
+    if width != 3u32 || height != 3u32 {
+        return .None
+    }
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    if !grid[0u64].is_empty() || !grid[2u64].is_empty() || !grid[6u64].is_empty() || !grid[8u64].is_empty() {
+        return .None
+    }
+    if grid[1u64].item_hash != nug || grid[3u64].item_hash != nug
+        || grid[5u64].item_hash != nug || grid[7u64].item_hash != nug
+    {
+        return .None
+    }
+    let center: SdStack = grid[4u64]
+    let .Some(ci) = ids.find_item(center.item_hash) else { return .None }
+    let sp: StandaloneSpec = standalone_item_spec(ci)
+    if sp.kind != .Key || sp.key == .None {
+        return .None
+    }
+    let kr: KeyringData = KeyringData.empty()
+    let _ = kr.try_insert(sp.key)
+    let out_idx: u32 = keyring_item_idx_for_key(sp.key)
+    .Some(CustomCraftResult {
+        item_hash: ids.item_hash(out_idx),
+        count: 1i64,
+        payload: .Keyring { data: kr },
+    })
+}
+
+priv fn rec_match_remote_group(
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    meta: SdMetaStore,
+) -> Option<CustomCraftResult> {
+    // Pattern: "X#X" where X = ender_pearl, # = remote_upgrade_bound (any single row of a 3-wide grid).
+    if width != 3u32 {
+        return .None
+    }
+    let pearl: u64 = content.id_hash_full("minecraft:ender_pearl")
+    let bound_h: u64 = ids.item_hash(ITM_REMOTE_BOUND)
+    let found_row: i32 = -1i32
+    let y: u32 = 0u32
+    while y < height {
+        let base: u64 = (y * 3u32).to_u64()
+        let a: SdStack = grid[base]
+        let b: SdStack = grid[base + 1u64]
+        let c: SdStack = grid[base + 2u64]
+        if a.is_empty() && b.is_empty() && c.is_empty() {
+            y += 1u32
+            continue
+        }
+        if found_row >= 0i32 { return .None }
+        if a.item_hash == pearl && b.item_hash == bound_h && c.item_hash == pearl {
+            found_row = y.to_i32()
+        } else {
+            return .None
+        }
+        y += 1u32
+    }
+    if found_row < 0i32 { return .None }
+    let center: SdStack = grid[(found_row.to_u32() * 3u32 + 1u32).to_u64()]
+    let binding: ControllerBinding = match meta.get_binding(center.meta_id) {
+        .Some(bd) => bd,
+        .None => ControllerBinding.empty(),
+    }
+    if !binding.valid {
+        return .Some(CustomCraftResult {
+            item_hash: ids.item_hash(ITM_REMOTE_GROUP),
+            count: 1i64,
+            payload: .None,
+        })
+    }
+    .Some(CustomCraftResult {
+        item_hash: ids.item_hash(ITM_REMOTE_GROUP_BOUND),
+        count: 1i64,
+        payload: .Binding { binding: binding },
+    })
+}
+
+priv fn rec_match_personal_cycle(
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    has_ftb_provider: bool,
+) -> Option<CustomCraftResult> {
+    if !has_ftb_provider {
+        return .None
+    }
+    let n: u64 = (width * height).to_u64()
+    let found: KeyKind = .None
+    let i: u64 = 0u64
+    while i < n {
+        let s: SdStack = grid[i]
+        if !s.is_empty() {
+            if found != .None { return .None }
+            let .Some(ii) = ids.find_item(s.item_hash) else { return .None }
+            let sp: StandaloneSpec = standalone_item_spec(ii)
+            if sp.kind != .Key || (sp.key != .Personal && sp.key != .PersonalFtb) {
+                return .None
+            }
+            found = sp.key
+        }
+        i += 1u64
+    }
+    let next: KeyKind = match found {
+        .Personal => .PersonalFtb,
+        .PersonalFtb => .Personal,
+        _ => return .None,
+    }
+    let .Some(oi) = key_item_idx(next) else { return .None }
+    .Some(CustomCraftResult { item_hash: ids.item_hash(oi), count: 1i64, payload: .None })
+}
+
+priv fn rec_match_add_upgrade(
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    meta: SdMetaStore,
+    cfg: SdConfig,
+) -> Option<CustomCraftResult> {
+    let n: u64 = (width * height).to_u64()
+    let drawer_bi: Option<u32> = .None
+    let drawer_meta: u32 = 0u32
+    let upgs: [UpgradeEntry; 8] = [UpgradeEntry.empty(); 8]
+    let upg_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let s: SdStack = grid[i]
+        if !s.is_empty() {
+            if ids.find_block(s.item_hash) is .Some(bi) {
+                if !block_is_drawer(block_spec(bi)) || drawer_bi.is_some() {
+                    return .None
+                }
+                drawer_bi = .Some(bi)
+                drawer_meta = s.meta_id
+            } else {
+                let uk: UpgradeKind = ids.upgrade_of(s.item_hash)
+                // Upstream `AddUpgradeRecipe` rejects `one_stack_upgrade` in the crafting grid.
+                if uk == .None || uk == .OneStack || upg_n >= 8u64 {
+                    return .None
+                }
+                let bd: ControllerBinding = if upgrade_is_remote_bound(uk) {
+                    meta.get_binding(s.meta_id) ?? ControllerBinding.empty()
+                } else {
+                    ControllerBinding.empty()
+                }
+                upgs[upg_n] = UpgradeEntry { kind: uk, meta_id: s.meta_id, binding: bd }
+                upg_n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let .Some(bi) = drawer_bi else { return .None }
+    if upg_n == 0u64 { return .None }
+    let node: DrawerNode = match meta.get_drawer(drawer_meta, bi, BlockCoord.new(0i32, 0i32, 0i32, 0i32), content.FACE_NORTH, cfg) {
+        .Some(d) => d,
+        .None => DrawerNode.new(BlockCoord.new(0i32, 0i32, 0i32, 0i32), bi, content.FACE_NORTH, cfg),
+    }
+    let k: u64 = 0u64
+    while k < upg_n {
+        if node.add_upgrade(upgs[k], cfg) != .Added {
+            return .None
+        }
+        k += 1u64
+    }
+    .Some(CustomCraftResult {
+        item_hash: ids.block_hash(bi),
+        count: 1i64,
+        payload: .Drawer { node: node },
+    })
+}
+
+priv fn rec_match_add_detached_upgrade(
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    meta: SdMetaStore,
+    cfg: SdConfig,
+) -> Option<CustomCraftResult> {
+    let n: u64 = (width * height).to_u64()
+    let det_idx: Option<u32> = .None
+    let det_meta: u32 = 0u32
+    let add_mult: i64 = 0i64
+    let upg_n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let s: SdStack = grid[i]
+        if !s.is_empty() {
+            let .Some(ii) = ids.find_item(s.item_hash) else { return .None }
+            if ii == ITM_DETACHED_EMPTY || ii == ITM_DETACHED_FULL {
+                if det_idx.is_some() { return .None }
+                det_idx = .Some(ii)
+                det_meta = s.meta_id
+            } else {
+                let sl: u8 = upgrade_storage_level(standalone_item_spec(ii).upgrade)
+                if sl == 0u8 || !cfg.storage_enabled[(sl - 1u8).to_u64()] {
+                    return .None
+                }
+                add_mult = resource.sat_add_i64(add_mult, cfg.storage_level_mult(sl))
+                upg_n += 1u32
+            }
+        }
+        i += 1u64
+    }
+    let .Some(di) = det_idx else { return .None }
+    if upg_n == 0u32 { return .None }
+    let data: DetachedDrawerData = meta.get_detached(det_meta) ?? DetachedDrawerData.empty()
+    let base: i64 = if data.stack_limit <= 0i64 { cfg.units_full_1.to_i64() } else { data.stack_limit }
+    let next_cap: i64 = resource.sat_mul_i64(base, add_mult)
+    data.stack_limit = if next_cap > SD_I32_MAX { SD_I32_MAX } else { next_cap }
+    .Some(CustomCraftResult {
+        item_hash: ids.item_hash(di),
+        count: 1i64,
+        payload: .Detached { data: data },
+    })
+}

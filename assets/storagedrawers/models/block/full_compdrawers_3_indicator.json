@@ -1,0 +1,16 @@
+{
+    "parent": "block/block",
+    "textures": {
+        "particle": "storagedrawers:block/indicator/indicator_comp_off",
+        "indicator": "storagedrawers:block/indicator/indicator_comp_off",
+        "indicatorOn": "storagedrawers:block/indicator/indicator_comp_on"
+    },
+    "render_type": "cutout",
+    "elements": [ {
+        "from": [ 1, 1, 0.99 ],
+        "to": [ 15, 15, 16],
+        "faces": {
+            "north": { "uv": [ 1, 1, 15, 15 ], "texture": "#indicator", "cullface": "north" }
+        }
+    } ]
+}

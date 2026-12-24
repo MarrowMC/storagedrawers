@@ -1,0 +1,342 @@
+namespace storagedrawers
+
+// Exact `MSH2` voxel shapes (full recessed drawers, half drawers, 2-block framing
+// table, 6-way key buttons), front-face sub-quadrant hit detection matching
+// upstream `FaceSlotBlock` / `BlockStandardDrawers` / `BlockCompDrawers`, and
+// cardinal-facing helpers.
+
+/// Returns the `(dx, dy, dz)` unit step for a `content.FACE_*` direction (`0..5`).
+@budget(max_heap_allocs: 0)
+pub fn face_step(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        5u8 => (1i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+}
+
+/// Returns the opposite `content.FACE_*` direction (`0..5`).
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(face: u8) -> u8 {
+    match face {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => 2u8,
+    }
+}
+
+/// Returns the clockwise horizontal direction (`N->E->S->W->N`).
+@budget(max_heap_allocs: 0)
+pub fn horiz_cw(face: u8) -> u8 {
+    match face {
+        2u8 => 5u8,
+        5u8 => 3u8,
+        3u8 => 4u8,
+        4u8 => 2u8,
+        _ => 5u8,
+    }
+}
+
+/// Returns the counter-clockwise horizontal direction (`N->W->S->E->N`).
+@budget(max_heap_allocs: 0)
+pub fn horiz_ccw(face: u8) -> u8 {
+    match face {
+        2u8 => 4u8,
+        4u8 => 3u8,
+        3u8 => 5u8,
+        5u8 => 2u8,
+        _ => 4u8,
+    }
+}
+
+/// Returns the lowercase Minecraft property string for `face` (`0..5`).
+@budget(max_heap_allocs: 0)
+pub fn face_name(face: u8) -> str {
+    match face {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        5u8 => "east",
+        _ => "north",
+    }
+}
+
+/// Returns `true` when `face` is a horizontal cardinal direction (`2..=5`).
+@budget(max_heap_allocs: 0)
+pub fn is_horiz_face(face: u8) -> bool {
+    face >= 2u8 && face <= 5u8
+}
+
+/// Normalizes a block-local coordinate into `[0.0, 1.0)` (or preserves `0..1`).
+@budget(max_heap_allocs: 0)
+priv fn shp_hit_within_x(side: u8, hx: f32, hz: f32, lo: f32, hi: f32) -> bool {
+    match side {
+        2u8 => hx > (1.0f32 - hi) && hx < (1.0f32 - lo),
+        3u8 => hx > lo && hx < hi,
+        4u8 => hz > lo && hz < hi,
+        5u8 => hz > (1.0f32 - hi) && hz < (1.0f32 - lo),
+        _ => false,
+    }
+}
+
+/// Computes the hit drawer slot (`0..3`) or `-1` (non-front face or 1 px outer trim)
+/// from block-local normalized hit coordinates `(hx, hy, hz)` in `[0.0, 1.0]`.
+/// Matches upstream `FaceSlotBlock`, `BlockStandardDrawers`, and `BlockCompDrawers`.
+@budget(max_heap_allocs: 0)
+pub fn face_slot_from_hit(
+    kind: BlockKind,
+    slots: u8,
+    facing: u8,
+    hit_face: u8,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+) -> i32 {
+    if !is_horiz_face(facing) || hit_face != facing {
+        return -1i32
+    }
+    if !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz) {
+        return -1i32
+    }
+    // 1 px outer trim frame (0.0625 .. 0.9375) is excluded so players can break
+    // drawers in Creative by clicking the trim, matching upstream `hitWithinArea`.
+    if !shp_hit_within_x(facing, hx, hz, 0.0625f32, 0.9375f32) {
+        return -1i32
+    }
+    if !(hy > 0.0625f32 && hy < 0.9375f32) {
+        return -1i32
+    }
+    let hit_top: bool = hy > 0.5f32 && hy < 1.0f32
+    if kind == .StandardDrawer {
+        if slots == 1u8 {
+            return 0i32
+        }
+        if slots == 2u8 {
+            return if hit_top { 0i32 } else { 1i32 }
+        }
+        if slots == 4u8 {
+            let hit_left: bool = shp_hit_within_x(facing, hx, hz, 0.0f32, 0.5f32)
+            if hit_left {
+                return if hit_top { 0i32 } else { 2i32 }
+            }
+            return if hit_top { 1i32 } else { 3i32 }
+        }
+        return -1i32
+    }
+    if kind == .CompactingDrawer {
+        if hit_top {
+            return 0i32
+        }
+        if slots == 2u8 {
+            return 1i32
+        }
+        if slots == 3u8 {
+            return if shp_hit_within_x(facing, hx, hz, 0.0f32, 0.5f32) { 1i32 } else { 2i32 }
+        }
+    }
+    -1i32
+}
+
+priv fn shp_px(x0: u8, y0: u8, z0: u8, x1: u8, y1: u8, z1: u8) -> content.QuarterBox {
+    content.QuarterBox.from_pixels(x0.to_i16(), y0.to_i16(), z0.to_i16(), x1.to_i16(), y1.to_i16(), z1.to_i16())
+}
+
+/// Returns the 5-box `MSH2` shape for a full-depth drawer (full cube minus the
+/// 1 px recessed `14x14` front cavity) facing `facing` (`2..=5`).
+pub fn full_drawer_boxes(facing: u8) -> [content.QuarterBox; 5] {
+    match facing {
+        // SOUTH (+Z): recess at [1,1,15..15,15,16]
+        3u8 => [
+            shp_px(0u8, 0u8, 0u8, 16u8, 16u8, 15u8),
+            shp_px(0u8, 0u8, 15u8, 16u8, 1u8, 16u8),
+            shp_px(0u8, 15u8, 15u8, 16u8, 16u8, 16u8),
+            shp_px(0u8, 1u8, 15u8, 1u8, 15u8, 16u8),
+            shp_px(15u8, 1u8, 15u8, 16u8, 15u8, 16u8),
+        ],
+        // WEST (-X): recess at [0,1,1..1,15,15]
+        4u8 => [
+            shp_px(1u8, 0u8, 0u8, 16u8, 16u8, 16u8),
+            shp_px(0u8, 0u8, 0u8, 1u8, 1u8, 16u8),
+            shp_px(0u8, 15u8, 0u8, 1u8, 16u8, 16u8),
+            shp_px(0u8, 1u8, 0u8, 1u8, 15u8, 1u8),
+            shp_px(0u8, 1u8, 15u8, 1u8, 15u8, 16u8),
+        ],
+        // EAST (+X): recess at [15,1,1..16,15,15]
+        5u8 => [
+            shp_px(0u8, 0u8, 0u8, 15u8, 16u8, 16u8),
+            shp_px(15u8, 0u8, 0u8, 16u8, 1u8, 16u8),
+            shp_px(15u8, 15u8, 0u8, 16u8, 16u8, 16u8),
+            shp_px(15u8, 1u8, 0u8, 16u8, 15u8, 1u8),
+            shp_px(15u8, 1u8, 15u8, 16u8, 15u8, 16u8),
+        ],
+        // NORTH (-Z): recess at [1,1,0..15,15,1]
+        _ => [
+            shp_px(0u8, 0u8, 1u8, 16u8, 16u8, 16u8),
+            shp_px(0u8, 0u8, 0u8, 16u8, 1u8, 1u8),
+            shp_px(0u8, 15u8, 0u8, 16u8, 16u8, 1u8),
+            shp_px(0u8, 1u8, 0u8, 1u8, 15u8, 1u8),
+            shp_px(15u8, 1u8, 0u8, 16u8, 15u8, 1u8),
+        ],
+    }
+}
+
+/// Returns the exact 1-box `MSH2` shape for a half-depth drawer (8 px deep, flush
+/// against the back face) facing `facing` (`2..=5`).
+pub fn half_drawer_box(facing: u8) -> [content.QuarterBox; 1] {
+    match facing {
+        3u8 => [shp_px(0u8, 0u8, 0u8, 16u8, 16u8, 8u8)],
+        4u8 => [shp_px(8u8, 0u8, 0u8, 16u8, 16u8, 16u8)],
+        5u8 => [shp_px(0u8, 0u8, 0u8, 8u8, 16u8, 16u8)],
+        _ => [shp_px(0u8, 0u8, 8u8, 16u8, 16u8, 16u8)],
+    }
+}
+
+/// Returns the 2-box `MSH2` shape for one half of `framing_table` matching upstream
+/// `BlockFramingTable.getShape`. `is_left` corresponds to `active=true`.
+pub fn framing_table_boxes(facing: u8, is_left: bool) -> [content.QuarterBox; 2] {
+    let top: content.QuarterBox = shp_px(0u8, 14u8, 0u8, 16u8, 16u8, 16u8)
+    let bot_n: content.QuarterBox = shp_px(1u8, 0u8, 0u8, 15u8, 14u8, 15u8)
+    let bot_s: content.QuarterBox = shp_px(1u8, 0u8, 1u8, 15u8, 14u8, 16u8)
+    let bot_w: content.QuarterBox = shp_px(1u8, 0u8, 1u8, 16u8, 14u8, 15u8)
+    let bot_e: content.QuarterBox = shp_px(0u8, 0u8, 1u8, 15u8, 14u8, 15u8)
+    let bot: content.QuarterBox = match facing {
+        2u8 => if is_left { bot_w } else { bot_e },
+        3u8 => if is_left { bot_e } else { bot_w },
+        4u8 => if is_left { bot_n } else { bot_s },
+        5u8 => if is_left { bot_s } else { bot_n },
+        _ => bot_e,
+    }
+    [top, bot]
+}
+
+/// Returns the 1-box `MSH2` shape for a `keybutton_*` block where `support_face`
+/// (`STATE_FACING_6` with `BLK_FACE_CLICKED`) points INTO the supporting block.
+pub fn keybutton_box(support_face: u8, pressed: bool) -> [content.QuarterBox; 1] {
+    let d: u8 = if pressed { 1u8 } else { 2u8 }
+    match support_face {
+        // Mounted on floor (support is DOWN)
+        0u8 => [shp_px(3u8, 0u8, 3u8, 13u8, d, 13u8)],
+        // Mounted on ceiling (support is UP)
+        1u8 => [shp_px(3u8, 16u8 - d, 3u8, 13u8, 16u8, 13u8)],
+        // Support is NORTH (z=0)
+        2u8 => [shp_px(3u8, 3u8, 0u8, 13u8, 13u8, d)],
+        // Support is SOUTH (z=16)
+        3u8 => [shp_px(3u8, 3u8, 16u8 - d, 13u8, 13u8, 16u8)],
+        // Support is WEST (x=0)
+        4u8 => [shp_px(0u8, 3u8, 3u8, d, 13u8, 13u8)],
+        // Support is EAST (x=16)
+        _ => [shp_px(16u8 - d, 3u8, 3u8, 16u8, 13u8, 13u8)],
+    }
+}
+
+/// Front-face 2D rectangle in drawer-local pixel units (`0..16`, `u` left-to-right
+/// when facing the drawer front, `v` bottom-to-top).
+@derive(Copy, Eq)
+pub struct FaceRectPx {
+    /// Center U coordinate in `[0, 16]`.
+    pub cu: f32
+    /// Center V coordinate in `[0, 16]`.
+    pub cv: f32
+    /// Width in pixels.
+    pub w: f32
+    /// Height in pixels.
+    pub h: f32
+}
+
+/// Returns the front-face item-icon rectangle (in `0..16` px) for `slot` on a drawer.
+@budget(max_heap_allocs: 0)
+pub fn slot_icon_rect_px(kind: BlockKind, slots: u8, slot: u8) -> FaceRectPx {
+    if kind == .CompactingDrawer {
+        if slots == 2u8 {
+            return if slot == 0u8 {
+                FaceRectPx { cu: 8.0f32, cv: 12.0f32, w: 4.0f32, h: 4.0f32 }
+            } else {
+                FaceRectPx { cu: 8.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 }
+            }
+        }
+        return match slot {
+            0u8 => FaceRectPx { cu: 8.0f32, cv: 12.0f32, w: 4.0f32, h: 4.0f32 },
+            1u8 => FaceRectPx { cu: 4.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 },
+            _ => FaceRectPx { cu: 12.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 },
+        }
+    }
+    match slots {
+        1u8 => FaceRectPx { cu: 8.0f32, cv: 8.0f32, w: 8.0f32, h: 8.0f32 },
+        2u8 => if slot == 0u8 {
+            FaceRectPx { cu: 8.0f32, cv: 12.0f32, w: 4.0f32, h: 4.0f32 }
+        } else {
+            FaceRectPx { cu: 8.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 }
+        },
+        _ => match slot {
+            0u8 => FaceRectPx { cu: 4.0f32, cv: 12.0f32, w: 4.0f32, h: 4.0f32 },
+            1u8 => FaceRectPx { cu: 12.0f32, cv: 12.0f32, w: 4.0f32, h: 4.0f32 },
+            2u8 => FaceRectPx { cu: 4.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 },
+            _ => FaceRectPx { cu: 12.0f32, cv: 4.0f32, w: 4.0f32, h: 4.0f32 },
+        },
+    }
+}
+
+/// Returns the front-face quantity-label anchor `(cu, cv)` in `0..16` px.
+@budget(max_heap_allocs: 0)
+pub fn slot_count_anchor_px(kind: BlockKind, slots: u8, slot: u8) -> (f32, f32) {
+    let r: FaceRectPx = slot_icon_rect_px(kind, slots, slot)
+    if kind == .StandardDrawer && slots == 1u8 {
+        return (r.cu, 13.75f32)
+    }
+    (r.cu, r.cv + r.h * 0.5f32 + 0.35f32)
+}
+
+/// Converts a drawer-local front-face point `(u, v, depth_from_front)` in block units
+/// (`u` left-to-right `0..1`, `v` bottom-to-top `0..1`, `depth` inward from outer
+/// front face `0..1`) into world-space `[x, y, z]`.
+@budget(max_heap_allocs: 0)
+pub fn front_face_to_world(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    facing: u8,
+    u: f64,
+    v: f64,
+    depth: f64,
+) -> [f64; 3] {
+    let x0: f64 = bx.to_f64()
+    let y0: f64 = by.to_f64()
+    let z0: f64 = bz.to_f64()
+    match facing {
+        // SOUTH (+Z): viewer looks -Z, so left->right is +X, outer front is z=1
+        3u8 => [x0 + u, y0 + v, z0 + 1.0f64 - depth],
+        // WEST (-X): viewer looks +X, so left->right is +Z, outer front is x=0
+        4u8 => [x0 + depth, y0 + v, z0 + u],
+        // EAST (+X): viewer looks -X, so left->right is -Z, outer front is x=1
+        5u8 => [x0 + 1.0f64 - depth, y0 + v, z0 + 1.0f64 - u],
+        // NORTH (-Z): viewer looks +Z, so left->right is -X, outer front is z=0
+        _ => [x0 + 1.0f64 - u, y0 + v, z0 + depth],
+    }
+}
+
+/// Returns the unit Y-rotation quaternion `[qx, qy, qz, qw]` rotating a `+Z`-facing
+/// unit quad to face outward along horizontal `facing` (`2..=5`).
+@budget(max_heap_allocs: 0)
+pub fn facing_quat_from_south(facing: u8) -> [f32; 4] {
+    let s: f32 = 0.70710678f32
+    match facing {
+        // SOUTH (+Z): 0 deg
+        3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        // EAST (+X): +90 deg around Y
+        5u8 => [0.0f32, s, 0.0f32, s],
+        // WEST (-X): -90 deg around Y
+        4u8 => [0.0f32, -s, 0.0f32, s],
+        // NORTH (-Z): 180 deg around Y
+        _ => [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+    }
+}

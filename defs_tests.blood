@@ -1,0 +1,155 @@
+namespace storagedrawers
+
+// Unit tests for `ids.blood`, `config.blood`, `shapes.blood`, and `defs.blood`.
+
+test "sd_catalog_counts_and_unique_hashes" {
+    let cat: IdCatalog = IdCatalog.new()
+    assert cat.block_hashes.len() == SD_BLOCK_COUNT.to_u64()
+    assert cat.item_hashes.len() == SD_STANDALONE_ITEM_COUNT.to_u64()
+    assert cat.block_by_hash.len() == SD_BLOCK_COUNT.to_u64()
+    assert cat.item_by_hash.len() == SD_STANDALONE_ITEM_COUNT.to_u64()
+
+    let all: Set<u64> = Set.new<u64>()
+    let visible: u32 = 0u32
+    let drawers: u32 = 0u32
+    let trims: u32 = 0u32
+    let framed: u32 = 0u32
+    let i: u32 = 0u32
+    while i < SD_BLOCK_COUNT {
+        let h: u64 = cat.block_hash(i)
+        assert h != 0u64
+        assert all.insert(h)
+        assert cat.find_block(h) == .Some(i)
+        let sp: BlockSpec = block_spec(i)
+        if block_is_drawer(sp) { drawers += 1u32 }
+        if sp.kind == .Trim { trims += 1u32 }
+        if sp.framed { framed += 1u32 } else { visible += 1u32 }
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < SD_STANDALONE_ITEM_COUNT {
+        let h: u64 = cat.item_hash(j)
+        assert h != 0u64
+        assert all.insert(h)
+        assert cat.find_item(h) == .Some(j)
+        let sp: StandaloneSpec = standalone_item_spec(j)
+        if !sp.hidden { visible += 1u32 }
+        if sp.kind == .Keyring || sp.kind == .DetachedFull {
+            assert sp.max_stack == 1u16
+        }
+        j += 1u32
+    }
+    assert all.len() == SD_TOTAL_ITEM_COUNT.to_u64()
+    assert drawers == 86u32 // 72 wood + 4 comp + 6 framed std + 4 framed comp
+    assert trims == 13u32   // 12 wood + 1 framed
+    assert framed == 13u32
+    assert visible == SD_CREATIVE_TAB_ITEM_COUNT
+
+    // Spot-check key names and framed mapping.
+    assert block_path(0u32) == "oak_full_drawers_1"
+    assert block_path(1u32) == "oak_full_drawers_2"
+    assert block_path(71u32) == "pale_oak_half_drawers_4"
+    assert block_path(83u32) == "pale_oak_trim"
+    assert framed_target_block_idx(0u32) == .Some(BLK_FRAMED_DRAWER_BASE)
+    assert framed_target_block_idx(BLK_COMP_3) == .Some(BLK_FRAMED_COMP_3)
+    assert framed_target_block_idx(BLK_CONTROLLER) == .Some(BLK_FRAMED_CONTROLLER)
+    assert framed_target_block_idx(BLK_CONTROLLER_IO) == .Some(BLK_FRAMED_CONTROLLER_IO)
+    assert framed_target_block_idx(BLK_WOOD_TRIM_BASE) == .Some(BLK_FRAMED_TRIM)
+    assert framed_target_block_idx(BLK_FRAMING_TABLE) is .None
+    assert framed_target_block_idx(BLK_KEYBTN_DRAWER) is .None
+
+    // Enum byte-tag round-trips.
+    let u: u8 = 0u8
+    while u <= 27u8 {
+        let .Some(uk) = upgrade_from_u8(u) else { assert false; return }
+        assert upgrade_to_u8(uk) == u
+        u += 1u8
+    }
+    assert upgrade_from_u8(28u8) is .None
+    let k: u8 = 0u8
+    while k <= 14u8 {
+        let .Some(kk) = key_from_u8(k) else { assert false; return }
+        assert key_to_u8(kk) == k
+        k += 1u8
+    }
+    assert key_from_u8(15u8) is .None
+}
+
+test "sd_register_content_builds_valid_mcnt" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let res = content.ContentPackBuilder.finish_checked(move b)
+    assert res is .Ok(_)
+    let raw: Vec<u8> = build_content_defs()
+    assert raw.len() > 1024u64
+}
+
+test "sd_face_slot_hit_all_four_cardinals_and_trim" {
+    // 2x2 standard drawer: slot 0=TL, 1=TR, 2=BL, 3=BR when looking at front face.
+    // NORTH (-Z): viewer looks +Z, so left is high X (0.75), right is low X (0.25).
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 2u8, 2u8, 0.75f32, 0.75f32, 0.0625f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 2u8, 2u8, 0.25f32, 0.75f32, 0.0625f32) == 1i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 2u8, 2u8, 0.75f32, 0.25f32, 0.0625f32) == 2i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 2u8, 2u8, 0.25f32, 0.25f32, 0.0625f32) == 3i32
+
+    // SOUTH (+Z): viewer looks -Z, so left is low X (0.25), right is high X (0.75).
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 3u8, 3u8, 0.25f32, 0.75f32, 0.9375f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 3u8, 3u8, 0.75f32, 0.75f32, 0.9375f32) == 1i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 3u8, 3u8, 0.25f32, 0.25f32, 0.9375f32) == 2i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 3u8, 3u8, 0.75f32, 0.25f32, 0.9375f32) == 3i32
+
+    // WEST (-X): viewer looks +X, so left is low Z (0.25), right is high Z (0.75).
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 4u8, 4u8, 0.0625f32, 0.75f32, 0.25f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 4u8, 4u8, 0.0625f32, 0.75f32, 0.75f32) == 1i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 4u8, 4u8, 0.0625f32, 0.25f32, 0.25f32) == 2i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 4u8, 4u8, 0.0625f32, 0.25f32, 0.75f32) == 3i32
+
+    // EAST (+X): viewer looks -X, so left is high Z (0.75), right is low Z (0.25).
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 5u8, 5u8, 0.9375f32, 0.75f32, 0.75f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 5u8, 5u8, 0.9375f32, 0.75f32, 0.25f32) == 1i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 5u8, 5u8, 0.9375f32, 0.25f32, 0.75f32) == 2i32
+    assert face_slot_from_hit(.StandardDrawer, 4u8, 5u8, 5u8, 0.9375f32, 0.25f32, 0.25f32) == 3i32
+
+    // 1x2 and 1x1 and compacting 2/3.
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.5f32, 0.5f32, 1.0f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 2u8, 3u8, 3u8, 0.5f32, 0.75f32, 1.0f32) == 0i32
+    assert face_slot_from_hit(.StandardDrawer, 2u8, 3u8, 3u8, 0.5f32, 0.25f32, 1.0f32) == 1i32
+    assert face_slot_from_hit(.CompactingDrawer, 2u8, 3u8, 3u8, 0.8f32, 0.7f32, 1.0f32) == 0i32
+    assert face_slot_from_hit(.CompactingDrawer, 2u8, 3u8, 3u8, 0.8f32, 0.3f32, 1.0f32) == 1i32
+    assert face_slot_from_hit(.CompactingDrawer, 3u8, 3u8, 3u8, 0.2f32, 0.7f32, 1.0f32) == 0i32
+    assert face_slot_from_hit(.CompactingDrawer, 3u8, 3u8, 3u8, 0.2f32, 0.3f32, 1.0f32) == 1i32
+    assert face_slot_from_hit(.CompactingDrawer, 3u8, 3u8, 3u8, 0.8f32, 0.3f32, 1.0f32) == 2i32
+
+    // 1 px outer trim, wrong face, and NaN all return -1.
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.03f32, 0.5f32, 1.0f32) == -1i32
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.97f32, 0.5f32, 1.0f32) == -1i32
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.5f32, 0.05f32, 1.0f32) == -1i32
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 2u8, 0.5f32, 0.5f32, 0.0f32) == -1i32
+    assert face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.0f32 / 0.0f32, 0.5f32, 1.0f32) == -1i32
+}
+
+test "sd_count_formatter_and_comp_rule_parser" {
+    assert format_count_approx(0i64) == "0"
+    assert format_count_approx(64i64) == "64"
+    assert format_count_approx(9999i64) == "9999"
+    assert format_count_approx(10_000i64) == "10.0K"
+    assert format_count_approx(12_540i64) == "12.5K"
+    assert format_count_approx(150_000i64) == "150K"
+    assert format_count_approx(1_250_000i64) == "1.3M"
+    assert format_count_approx(250_000_000i64) == "250M"
+    assert format_count_approx(2_147_483_647i64) == "2.1G"
+    assert format_count_exact(0i64) == ""
+    assert format_count_exact(42i64) == "42"
+    assert format_stack_notation(204i64, 64u16) == "3x64+12"
+    assert format_stack_notation(128i64, 64u16) == "2x64"
+    assert format_stack_notation(5i64, 64u16) == "5"
+    assert format_stack_notation(0i64, 64u16) == ""
+
+    let .Some(r) = parse_comp_rule("minecraft:clay, minecraft:clay_ball, 4") else { assert false; return }
+    assert r.conv_rate == 4u32
+    assert r.upper == content.id_hash_full("minecraft:clay")
+    assert parse_comp_rule("minecraft:clay, minecraft:clay, 4") is .None
+    assert parse_comp_rule("minecraft:clay, minecraft:clay_ball, 1") is .None
+    assert parse_comp_rule("minecraft:clay, minecraft:clay_ball, 999") is .None
+    assert parse_comp_rule("bad") is .None
+}

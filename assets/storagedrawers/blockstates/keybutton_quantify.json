@@ -1,0 +1,66 @@
+{
+  "variants": {
+    "facing=down,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button"
+    },
+    "facing=down,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed"
+    },
+    "facing=up,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button",
+      "x": 180,
+      "y": 180
+    },
+    "facing=up,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed",
+      "x": 180,
+      "y": 180
+    },
+    "facing=south,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button",
+      "uvlock": true,
+      "x": 90
+    },
+    "facing=south,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed",
+      "uvlock": true,
+      "x": 90
+    },
+    "facing=north,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button",
+      "uvlock": true,
+      "x": 90,
+      "y": 180
+    },
+    "facing=north,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed",
+      "uvlock": true,
+      "x": 90,
+      "y": 180
+    },
+    "facing=east,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button",
+      "uvlock": true,
+      "x": 90,
+      "y": 270
+    },
+    "facing=east,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed",
+      "uvlock": true,
+      "x": 90,
+      "y": 270
+    },
+    "facing=west,powered=false": {
+      "model": "storagedrawers:block/button/quantify_key_button",
+      "uvlock": true,
+      "x": 90,
+      "y": 90
+    },
+    "facing=west,powered=true": {
+      "model": "storagedrawers:block/button/quantify_key_button_pressed",
+      "uvlock": true,
+      "x": 90,
+      "y": 90
+    }
+  }
+}

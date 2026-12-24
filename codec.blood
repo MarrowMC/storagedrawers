@@ -1,0 +1,1070 @@
+namespace storagedrawers
+
+// Versioned, bounded, fail-closed binary codecs for:
+// 1. `SDW1` world save blob (with IEEE CRC-32 trailer)
+// 2. `MCP1` item component payloads (`SdMetaStore`, Blood-range `0xB200_0000..0xB2FF_FFFF`)
+// 3. `NetC2s` / `NetS2c` network packets with strict length & value validation.
+
+/// Save-blob key passed to `marrow.Save.save_blob` / `load_blob`.
+pub const SD_SAVE_BLOB_KEY: u64 = 0x5344_5731_0000_0001u64
+
+/// Four-byte magic `"SDW1"` (little-endian).
+pub const SD_SAVE_MAGIC: u32 = 0x3157_4453u32
+
+/// Current `SDW1` save format version.
+pub const SD_SAVE_VERSION: u16 = 1u16
+
+/// Maximum accepted `SDW1` save blob size (`16 MiB`).
+pub const SD_SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum node count per section when decoding `SDW1`.
+pub const SD_SAVE_MAX_NODES: u32 = 65_536u32
+
+/// Dedicated Blood-originated `meta_id` range for Storage Drawers (disjoint from
+/// LaserIO `0xA000_0000` and other Marrow ports).
+pub const SD_META_ID_MIN: u32 = 0xB200_0000u32
+/// Inclusive upper bound of Storage Drawers' Blood-originated `meta_id` range.
+pub const SD_META_ID_MAX: u32 = 0xB2FF_FFFFu32
+
+/// `MCP1` component key for serialized drawer block-item state.
+pub const COMP_KEY_DRAWER: str = "storagedrawers:drawer_data"
+/// `MCP1` component key for `detached_drawer` contents.
+pub const COMP_KEY_DETACHED: str = "storagedrawers:detached_drawer"
+/// `MCP1` component key for `keyring` contents.
+pub const COMP_KEY_KEYRING: str = "storagedrawers:keyring"
+/// `MCP1` component key for `remote_upgrade_bound` controller binding.
+pub const COMP_KEY_BINDING: str = "storagedrawers:controller_binding"
+/// `MCP1` component key for `framed_*` material references.
+pub const COMP_KEY_FRAME: str = "storagedrawers:frame_data"
+
+/// Network channel name for Storage Drawers C2S and S2C messages.
+pub const SD_NET_CHANNEL_NAME: str = "storagedrawers:main"
+
+/// C2S packet: `PlayerBoolConfig` (`invert_shift`, `invert_click`).
+pub const PKT_C2S_PLAYER_PREFS: u8 = 1u8
+/// C2S packet: `ScreenClick` (container slot click from client UI).
+pub const PKT_C2S_SCREEN_CLICK: u8 = 2u8
+/// C2S packet: `ScreenClose` (request closing active mod screen).
+pub const PKT_C2S_SCREEN_CLOSE: u8 = 3u8
+/// S2C packet: `CountUpdate` (single drawer slot count update).
+pub const PKT_S2C_COUNT_UPDATE: u8 = 10u8
+/// S2C packet: `DrawerSync` (full drawer snapshot for client rendering).
+pub const PKT_S2C_DRAWER_SYNC: u8 = 11u8
+
+/// Maximum allowed C2S packet length in bytes.
+pub const SD_NET_MAX_C2S_BYTES: u64 = 64u64
+/// Maximum allowed S2C packet length in bytes.
+pub const SD_NET_MAX_S2C_BYTES: u64 = 512u64
+
+/// Maximum player interaction reach squared (8.0 blocks, generous for server lag).
+pub const SD_MAX_REACH_SQ: f64 = 64.0f64
+
+/// Screen-click action codes carried in `PKT_C2S_SCREEN_CLICK`.
+pub const CLICK_PICKUP_ALL: u8 = 0u8
+/// Right-click split / pick up half.
+pub const CLICK_PICKUP_HALF: u8 = 1u8
+/// Shift-click quick-move.
+pub const CLICK_QUICK_MOVE: u8 = 2u8
+/// Number-key hotbar swap (`arg = 0..=8`).
+pub const CLICK_HOTBAR_SWAP: u8 = 3u8
+/// Drop one (`arg = 0`) or full stack (`arg = 1`).
+pub const CLICK_DROP: u8 = 4u8
+/// Double-click gather matching stacks into cursor.
+pub const CLICK_PICKUP_ALL_MATCHING: u8 = 5u8
+
+/// Screen-click target region codes.
+pub const REGION_STORAGE: u8 = 0u8
+/// Upgrade slot `0..=6`.
+pub const REGION_UPGRADE: u8 = 1u8
+/// Player inventory slot `0..=35`.
+pub const REGION_PLAYER: u8 = 2u8
+/// Framing table input `0..=3` or output `4`.
+pub const REGION_FRAMING: u8 = 3u8
+
+/// Computes IEEE 802.3 CRC-32 (`0xEDB88320`) over `data`.
+@budget(max_heap_allocs: 0)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            let mask: u32 = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Bounds-checked binary cursor (never traps on truncated input).
+priv struct CdcReader {
+    pub pos: u64
+    pub ok: bool
+}
+
+priv fn cdc_r_u8(mut r: CdcReader, buf: [u8]) -> u8 {
+    if !r.ok || r.pos >= buf.len() { r.ok = false; return 0u8 }
+    let v: u8 = buf[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn cdc_r_bool(mut r: CdcReader, buf: [u8]) -> bool {
+    let v: u8 = cdc_r_u8(mut r, buf)
+    if v > 1u8 { r.ok = false; return false }
+    v == 1u8
+}
+
+priv fn cdc_r_u16(mut r: CdcReader, buf: [u8]) -> u16 {
+    if !r.ok || buf.len() - r.pos < 2u64 { r.ok = false; return 0u16 }
+    let v: u16 = wire.get_u16_le(buf, r.pos)
+    r.pos += 2u64
+    v
+}
+
+priv fn cdc_r_u32(mut r: CdcReader, buf: [u8]) -> u32 {
+    if !r.ok || buf.len() - r.pos < 4u64 { r.ok = false; return 0u32 }
+    let v: u32 = wire.get_u32_le(buf, r.pos)
+    r.pos += 4u64
+    v
+}
+
+priv fn cdc_r_i32(mut r: CdcReader, buf: [u8]) -> i32 {
+    cdc_u32_to_i32(cdc_r_u32(mut r, buf))
+}
+
+priv fn cdc_r_u64(mut r: CdcReader, buf: [u8]) -> u64 {
+    if !r.ok || buf.len() - r.pos < 8u64 { r.ok = false; return 0u64 }
+    let v: u64 = wire.get_u64_le(buf, r.pos)
+    r.pos += 8u64
+    v
+}
+
+priv fn cdc_r_i64(mut r: CdcReader, buf: [u8]) -> i64 {
+    cdc_u64_to_i64(cdc_r_u64(mut r, buf))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdc_i32_to_u32(v: i32) -> u32 {
+    if v >= 0i32 { v.to_u32() } else { (v.to_i64() + 4_294_967_296i64).to_u32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdc_u32_to_i32(v: u32) -> i32 {
+    if v <= 0x7FFF_FFFFu32 {
+        v.to_i32()
+    } else {
+        (v.to_i64() - 4_294_967_296i64).to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdc_i64_to_u64(v: i64) -> u64 {
+    if v >= 0i64 { v.to_u64() } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdc_u64_to_i64(v: u64) -> i64 {
+    if v <= 0x7FFF_FFFF_FFFF_FFFFu64 { v.to_i64() } else { -1i64 }
+}
+
+priv fn cdc_w_coord(mut b: std.bytes.Bytes, c: BlockCoord) {
+    b.push_u32_le(cdc_i32_to_u32(c.dim))
+    b.push_u32_le(cdc_i32_to_u32(c.x))
+    b.push_u32_le(cdc_i32_to_u32(c.y))
+    b.push_u32_le(cdc_i32_to_u32(c.z))
+}
+
+priv fn cdc_r_coord(mut r: CdcReader, buf: [u8]) -> BlockCoord {
+    let dim: i32 = cdc_r_i32(mut r, buf)
+    let x: i32 = cdc_r_i32(mut r, buf)
+    let y: i32 = cdc_r_i32(mut r, buf)
+    let z: i32 = cdc_r_i32(mut r, buf)
+    BlockCoord.new(dim, x, y, z)
+}
+
+priv fn cdc_w_binding(mut b: std.bytes.Bytes, bd: ControllerBinding) {
+    b.push_byte(if bd.valid { 1u8 } else { 0u8 })
+    cdc_w_coord(mut b, bd.pos)
+}
+
+priv fn cdc_r_binding(mut r: CdcReader, buf: [u8]) -> ControllerBinding {
+    let valid: bool = cdc_r_bool(mut r, buf)
+    let pos: BlockCoord = cdc_r_coord(mut r, buf)
+    ControllerBinding { valid: valid, pos: pos }
+}
+
+priv fn cdc_w_frame(mut b: std.bytes.Bytes, f: FrameData) {
+    b.push_u64_le(f.side_hash)
+    b.push_u32_le(f.side_meta)
+    b.push_u64_le(f.trim_hash)
+    b.push_u32_le(f.trim_meta)
+    b.push_u64_le(f.front_hash)
+    b.push_u32_le(f.front_meta)
+}
+
+priv fn cdc_r_frame(mut r: CdcReader, buf: [u8]) -> FrameData {
+    let sh: u64 = cdc_r_u64(mut r, buf)
+    let sm: u32 = cdc_r_u32(mut r, buf)
+    let th: u64 = cdc_r_u64(mut r, buf)
+    let tm: u32 = cdc_r_u32(mut r, buf)
+    let fh: u64 = cdc_r_u64(mut r, buf)
+    let fm: u32 = cdc_r_u32(mut r, buf)
+    FrameData { side_hash: sh, side_meta: sm, trim_hash: th, trim_meta: tm, front_hash: fh, front_meta: fm }
+}
+
+priv fn cdc_w_stack(mut b: std.bytes.Bytes, s: SdStack) {
+    if s.is_empty() {
+        b.push_u64_le(0u64)
+        b.push_u32_le(0u32)
+        b.push_u16_le(64u16)
+        b.push_u64_le(0u64)
+    } else {
+        b.push_u64_le(s.item_hash)
+        b.push_u32_le(s.meta_id)
+        b.push_u16_le(s.max_stack)
+        b.push_u64_le(cdc_i64_to_u64(s.count))
+    }
+}
+
+priv fn cdc_r_stack(mut r: CdcReader, buf: [u8]) -> SdStack {
+    let h: u64 = cdc_r_u64(mut r, buf)
+    let m: u32 = cdc_r_u32(mut r, buf)
+    let ms: u16 = cdc_r_u16(mut r, buf)
+    let c: i64 = cdc_r_i64(mut r, buf)
+    if c < 0i64 || c > SD_I32_MAX || ms > 255u16 {
+        r.ok = false
+        return SdStack.empty()
+    }
+    SdStack.new(h, m, ms, c)
+}
+
+priv fn cdc_w_drawer_body(mut b: std.bytes.Bytes, d: DrawerNode) {
+    b.push_u32_le(d.block_idx)
+    b.push_byte(d.facing)
+    let flags: u8 = (if d.attrs.lock_populated { 1u8 } else { 0u8 })
+        | (if d.attrs.lock_empty { 2u8 } else { 0u8 })
+        | (if d.attrs.concealed { 4u8 } else { 0u8 })
+        | (if d.attrs.show_quantity { 8u8 } else { 0u8 })
+        | (if d.attrs.suspended { 16u8 } else { 0u8 })
+        | (if d.attrs.owner.valid { 32u8 } else { 0u8 })
+    b.push_byte(flags)
+    let prio_u8: u8 = (d.attrs.priority.to_i32() + 2i32).to_u8()
+    b.push_byte(prio_u8)
+    b.push_byte(d.attrs.security_provider)
+    b.push_u64_le(d.attrs.owner.hi)
+    b.push_u64_le(d.attrs.owner.lo)
+
+    let ui: u64 = 0u64
+    while ui < UPGRADE_SLOT_COUNT {
+        let e: UpgradeEntry = d.upgrades.slots[ui]
+        b.push_byte(upgrade_to_u8(e.kind))
+        b.push_u32_le(e.meta_id)
+        cdc_w_binding(mut b, e.binding)
+        ui += 1u64
+    }
+    let si: u64 = 0u64
+    while si < MAX_DRAWER_SLOTS {
+        let s: DrawerSlot = d.slots[si]
+        b.push_u64_le(s.item_hash)
+        b.push_u32_le(s.meta_id)
+        b.push_u16_le(s.max_stack)
+        b.push_u64_le(cdc_i64_to_u64(s.count))
+        b.push_byte(if s.missing { 1u8 } else { 0u8 })
+        si += 1u64
+    }
+    b.push_byte(d.comp.open_slots)
+    b.push_u32_le(d.comp.meta0)
+    b.push_u64_le(cdc_i64_to_u64(d.comp.pooled_count))
+    let ti: u64 = 0u64
+    while ti < MAX_COMP_TIERS {
+        b.push_u64_le(d.comp.items[ti])
+        b.push_u16_le(d.comp.max_stacks[ti])
+        b.push_u32_le(d.comp.conv_rate[ti])
+        ti += 1u64
+    }
+    cdc_w_frame(mut b, d.frame)
+}
+
+priv fn cdc_r_drawer_body(mut r: CdcReader, buf: [u8], pos: BlockCoord, cfg: SdConfig) -> DrawerNode {
+    let bi: u32 = cdc_r_u32(mut r, buf)
+    let facing: u8 = cdc_r_u8(mut r, buf)
+    if bi >= SD_BLOCK_COUNT || !block_is_drawer(block_spec(bi)) || !is_horiz_face(facing) {
+        r.ok = false
+        return DrawerNode.new(pos, 0u32, content.FACE_NORTH, cfg)
+    }
+    let flags: u8 = cdc_r_u8(mut r, buf)
+    let prio_u8: u8 = cdc_r_u8(mut r, buf)
+    let sec: u8 = cdc_r_u8(mut r, buf)
+    let ohi: u64 = cdc_r_u64(mut r, buf)
+    let olo: u64 = cdc_r_u64(mut r, buf)
+    if prio_u8 > 4u8 || sec > SEC_FTB {
+        r.ok = false
+        return DrawerNode.new(pos, 0u32, content.FACE_NORTH, cfg)
+    }
+    let d: DrawerNode = DrawerNode.new(pos, bi, facing, cfg)
+    d.attrs = DrawerAttrs {
+        lock_populated: (flags & 1u8) != 0u8,
+        lock_empty: (flags & 2u8) != 0u8,
+        concealed: (flags & 4u8) != 0u8,
+        show_quantity: (flags & 8u8) != 0u8,
+        suspended: (flags & 16u8) != 0u8,
+        priority: (prio_u8.to_i32() - 2i32).to_i8(),
+        owner: if (flags & 32u8) != 0u8 { PlayerUuid.of(ohi, olo) } else { PlayerUuid.none() },
+        security_provider: sec,
+    }
+    let ui: u64 = 0u64
+    while ui < UPGRADE_SLOT_COUNT {
+        let uk_b: u8 = cdc_r_u8(mut r, buf)
+        let um: u32 = cdc_r_u32(mut r, buf)
+        let bd: ControllerBinding = cdc_r_binding(mut r, buf)
+        match upgrade_from_u8(uk_b) {
+            .Some(uk) => d.upgrades.slots[ui] = UpgradeEntry { kind: uk, meta_id: um, binding: bd },
+            .None => r.ok = false,
+        }
+        ui += 1u64
+    }
+    d.upgrades.sync(cfg)
+    let si: u64 = 0u64
+    while si < MAX_DRAWER_SLOTS {
+        let ih: u64 = cdc_r_u64(mut r, buf)
+        let im: u32 = cdc_r_u32(mut r, buf)
+        let ms: u16 = cdc_r_u16(mut r, buf)
+        let cnt: i64 = cdc_r_i64(mut r, buf)
+        let miss: bool = cdc_r_bool(mut r, buf)
+        if cnt < 0i64 || cnt > SD_I32_MAX || ms > 255u16 {
+            r.ok = false
+        }
+        d.slots[si] = DrawerSlot {
+            item_hash: ih,
+            meta_id: im,
+            max_stack: if ms == 0u16 { 64u16 } else { ms },
+            count: if ih == 0u64 { 0i64 } else { cnt },
+            missing: miss,
+        }
+        si += 1u64
+    }
+    let open_s: u8 = cdc_r_u8(mut r, buf)
+    let m0: u32 = cdc_r_u32(mut r, buf)
+    let pooled: i64 = cdc_r_i64(mut r, buf)
+    if open_s == 0u8 || open_s > 3u8 || pooled < 0i64 || pooled > SD_I32_MAX {
+        r.ok = false
+    }
+    d.comp.open_slots = if open_s == 0u8 || open_s > 3u8 { 1u8 } else { open_s }
+    d.comp.meta0 = m0
+    d.comp.pooled_count = if pooled < 0i64 { 0i64 } else { pooled }
+    let ti: u64 = 0u64
+    while ti < MAX_COMP_TIERS {
+        let ih: u64 = cdc_r_u64(mut r, buf)
+        let ms: u16 = cdc_r_u16(mut r, buf)
+        let cr: u32 = cdc_r_u32(mut r, buf)
+        if ms > 255u16 || cr > 1_000_000u32 {
+            r.ok = false
+        }
+        d.comp.items[ti] = ih
+        d.comp.max_stacks[ti] = if ms == 0u16 { 64u16 } else { ms }
+        d.comp.conv_rate[ti] = cr
+        ti += 1u64
+    }
+    d.frame = cdc_r_frame(mut r, buf)
+    d
+}
+
+/// Encodes a `DrawerNode` payload (without world coordinate) for `MCP1` item storage.
+pub fn encode_drawer_payload(d: DrawerNode) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+    b.push_byte(1u8)
+    cdc_w_drawer_body(mut b, d)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `DrawerNode` payload produced by `encode_drawer_payload`.
+pub fn decode_drawer_payload(raw: [u8], pos: BlockCoord, cfg: SdConfig) -> Option<DrawerNode> {
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    if cdc_r_u8(mut r, raw) != 1u8 { return .None }
+    let d: DrawerNode = cdc_r_drawer_body(mut r, raw, pos, cfg)
+    if !r.ok || r.pos != raw.len() { return .None }
+    .Some(d)
+}
+
+/// Encodes a `DetachedDrawerData` payload.
+pub fn encode_detached_payload(d: DetachedDrawerData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(1u8)
+    b.push_u64_le(d.item_hash)
+    b.push_u32_le(d.meta_id)
+    b.push_u16_le(d.max_stack)
+    b.push_u64_le(cdc_i64_to_u64(d.count))
+    b.push_u64_le(cdc_i64_to_u64(d.stack_limit))
+    b.push_byte(if d.is_heavy { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `DetachedDrawerData` payload.
+pub fn decode_detached_payload(raw: [u8]) -> Option<DetachedDrawerData> {
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    if cdc_r_u8(mut r, raw) != 1u8 { return .None }
+    let ih: u64 = cdc_r_u64(mut r, raw)
+    let im: u32 = cdc_r_u32(mut r, raw)
+    let ms: u16 = cdc_r_u16(mut r, raw)
+    let cnt: i64 = cdc_r_i64(mut r, raw)
+    let lim: i64 = cdc_r_i64(mut r, raw)
+    let hv: bool = cdc_r_bool(mut r, raw)
+    if !r.ok || r.pos != raw.len() || cnt < 0i64 || cnt > SD_I32_MAX || lim < 0i64 || lim > SD_I32_MAX || ms > 255u16 {
+        return .None
+    }
+    .Some(DetachedDrawerData {
+        item_hash: ih, meta_id: im, max_stack: if ms == 0u16 { 64u16 } else { ms },
+        count: cnt, stack_limit: lim, is_heavy: hv,
+    })
+}
+
+/// Encodes a `KeyringData` payload.
+pub fn encode_keyring_payload(kr: KeyringData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    b.push_byte(1u8)
+    let n: u8 = if kr.len > 16u8 { 16u8 } else { kr.len }
+    b.push_byte(n)
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        b.push_byte(key_to_u8(kr.keys[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `KeyringData` payload.
+pub fn decode_keyring_payload(raw: [u8]) -> Option<KeyringData> {
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    if cdc_r_u8(mut r, raw) != 1u8 { return .None }
+    let n: u8 = cdc_r_u8(mut r, raw)
+    if n > 16u8 { return .None }
+    let kr: KeyringData = KeyringData.empty()
+    kr.len = n
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        let kb: u8 = cdc_r_u8(mut r, raw)
+        let .Some(k) = key_from_u8(kb) else { return .None }
+        if k == .None { return .None }
+        kr.keys[i] = k
+        i += 1u64
+    }
+    if !r.ok || r.pos != raw.len() { return .None }
+    .Some(kr)
+}
+
+/// Encodes a `ControllerBinding` payload.
+pub fn encode_binding_payload(bd: ControllerBinding) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    b.push_byte(1u8)
+    cdc_w_binding(mut b, bd)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `ControllerBinding` payload.
+pub fn decode_binding_payload(raw: [u8]) -> Option<ControllerBinding> {
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    if cdc_r_u8(mut r, raw) != 1u8 { return .None }
+    let bd: ControllerBinding = cdc_r_binding(mut r, raw)
+    if !r.ok || r.pos != raw.len() { return .None }
+    .Some(bd)
+}
+
+/// Encodes a `FrameData` payload.
+pub fn encode_frame_payload(f: FrameData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    b.push_byte(1u8)
+    cdc_w_frame(mut b, f)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `FrameData` payload.
+pub fn decode_frame_payload(raw: [u8]) -> Option<FrameData> {
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    if cdc_r_u8(mut r, raw) != 1u8 { return .None }
+    let f: FrameData = cdc_r_frame(mut r, raw)
+    if !r.ok || r.pos != raw.len() { return .None }
+    .Some(f)
+}
+
+/// Persistent store of Storage Drawers' Blood-range `MCP1` component patches.
+pub struct SdMetaStore {
+    /// Interned `MCP1` patches keyed by `meta_id` (`SD_META_ID_MIN..=SD_META_ID_MAX`).
+    pub table: component.ComponentInternTable
+    /// Next candidate `meta_id` to allocate.
+    pub next_id: u32
+}
+
+/// Creates an empty `SdMetaStore`.
+pub fn SdMetaStore.new() -> SdMetaStore {
+    SdMetaStore {
+        table: component.ComponentInternTable.new_blood_range(),
+        next_id: SD_META_ID_MIN,
+    }
+}
+
+/// Returns `true` when `meta_id` is inside Storage Drawers' Blood-range band.
+@budget(max_heap_allocs: 0)
+pub fn is_sd_meta_id(meta_id: u32) -> bool {
+    meta_id >= SD_META_ID_MIN && meta_id <= SD_META_ID_MAX
+}
+
+/// Wraps an unwrapped canonical `MCP1` patch in host-safe `minecraft:custom_data`
+/// (`marrow_mcp1`), preserving native `minecraft:*` siblings (such as `max_stack_size`).
+pub fn wrap_sd_mcp1_for_host(raw: [u8]) -> Option<Vec<u8>> {
+    if component.has_wrapped_custom_data_mcp1(raw) {
+        let cp: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            cp.push(raw[i])
+            i += 1u64
+        }
+        return .Some(cp)
+    }
+    component.wrap_host_custom_data_mcp1(raw)
+}
+
+priv fn cdc_intern_patch(mut ms: SdMetaStore, patch: component.ComponentPatch) -> u32 {
+    let .Some(raw) = component.encode_patch_checked(patch) else {
+        return 0u32
+    }
+    let h: u64 = component.patch_bytes_xxh64(raw.view_of())
+    // Deduplicate against existing entries.
+    let ids: Vec<u32> = ms.table.iter_ids_sorted()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if ms.table.hash_for_id(mid) is .Some(eh) {
+            if eh == h {
+                if ms.table.lookup_by_id(mid) is .Some(eb) {
+                    if std.bytes.eq(eb, raw.view_of()) {
+                        return mid
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let span: u32 = SD_META_ID_MAX - SD_META_ID_MIN + 1u32
+    let start: u32 = if is_sd_meta_id(ms.next_id) { ms.next_id - SD_META_ID_MIN } else { 0u32 }
+    let probe: u32 = 0u32
+    while probe < 65536u32 {
+        let cand: u32 = SD_META_ID_MIN + ((start + probe) % span)
+        if !ms.table.contains(cand) {
+            if ms.table.insert_with_id(cand, raw.view_of()) {
+                ms.next_id = SD_META_ID_MIN + ((start + probe + 1u32) % span)
+                return cand
+            }
+            return 0u32
+        }
+        probe += 1u32
+    }
+    0u32
+}
+
+/// Interns a `DrawerNode` as an `MCP1` `meta_id` (sets `minecraft:max_stack_size = 1`
+/// when `d.has_item_contents()` is true, matching upstream `BlockDrawers.getMainDrop`).
+pub fn SdMetaStore.intern_drawer(mut ms: SdMetaStore, d: DrawerNode) -> u32 {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_drawer_payload(d)
+    p.set_key(COMP_KEY_DRAWER, body.view_of())
+    if !d.frame.is_empty() {
+        let fb: Vec<u8> = encode_frame_payload(d.frame)
+        p.set_key(COMP_KEY_FRAME, fb.view_of())
+    }
+    if d.has_item_contents() {
+        // Unnamed NBT TAG_Int (0x03) + big-endian 1 for `NbtIo.readAnyTag`.
+        let one: [u8; 5] = [3u8, 0u8, 0u8, 0u8, 1u8]
+        p.set_key("minecraft:max_stack_size", one)
+    }
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `DetachedDrawerData` as an `MCP1` `meta_id`.
+pub fn SdMetaStore.intern_detached(mut ms: SdMetaStore, d: DetachedDrawerData) -> u32 {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_detached_payload(d)
+    p.set_key(COMP_KEY_DETACHED, body.view_of())
+    if d.count > 0i64 {
+        let one: [u8; 5] = [3u8, 0u8, 0u8, 0u8, 1u8]
+        p.set_key("minecraft:max_stack_size", one)
+    }
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `KeyringData` as an `MCP1` `meta_id` (`0` when empty).
+pub fn SdMetaStore.intern_keyring(mut ms: SdMetaStore, kr: KeyringData) -> u32 {
+    if kr.len == 0u8 { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_keyring_payload(kr)
+    p.set_key(COMP_KEY_KEYRING, body.view_of())
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `ControllerBinding` as an `MCP1` `meta_id` (`0` when unbound).
+pub fn SdMetaStore.intern_binding(mut ms: SdMetaStore, bd: ControllerBinding) -> u32 {
+    if !bd.valid { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_binding_payload(bd)
+    p.set_key(COMP_KEY_BINDING, body.view_of())
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `FrameData` as an `MCP1` `meta_id` (`0` when empty).
+pub fn SdMetaStore.intern_frame(mut ms: SdMetaStore, f: FrameData) -> u32 {
+    if f.is_empty() { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_frame_payload(f)
+    p.set_key(COMP_KEY_FRAME, body.view_of())
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Decodes a stored `DrawerNode` from `meta_id`, updating `pos`, `block_idx`, and `facing`.
+pub fn SdMetaStore.get_drawer(
+    ms: SdMetaStore,
+    meta_id: u32,
+    block_idx: u32,
+    pos: BlockCoord,
+    facing: u8,
+    cfg: SdConfig,
+) -> Option<DrawerNode> {
+    if meta_id == 0u32 { return .None }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    if patch.get_payload(COMP_KEY_DRAWER) is .Some(raw) {
+        let .Some(d) = decode_drawer_payload(raw, pos, cfg) else { return .None }
+        let out: DrawerNode = d
+        out.pos = pos
+        out.block_idx = block_idx
+        out.facing = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+        if patch.get_payload(COMP_KEY_FRAME) is .Some(fr) {
+            if decode_frame_payload(fr) is .Some(fd) {
+                out.frame = fd
+            }
+        }
+        return .Some(out)
+    }
+    if patch.get_payload(COMP_KEY_FRAME) is .Some(fr) {
+        if decode_frame_payload(fr) is .Some(fd) {
+            let out: DrawerNode = DrawerNode.new(pos, block_idx, facing, cfg)
+            out.frame = fd
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `meta_id` holds a drawer with stored items (for nesting & heavy checks).
+pub fn SdMetaStore.is_filled_drawer(ms: SdMetaStore, meta_id: u32, cfg: SdConfig) -> bool {
+    if meta_id == 0u32 { return false }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return false }
+    let .Some(raw) = patch.get_payload(COMP_KEY_DRAWER) else { return false }
+    let .Some(d) = decode_drawer_payload(raw, BlockCoord.new(0i32, 0i32, 0i32, 0i32), cfg) else { return false }
+    d.has_stored_items()
+}
+
+/// Decodes a `DetachedDrawerData` from `meta_id`.
+pub fn SdMetaStore.get_detached(ms: SdMetaStore, meta_id: u32) -> Option<DetachedDrawerData> {
+    if meta_id == 0u32 { return .None }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(raw) = patch.get_payload(COMP_KEY_DETACHED) else { return .None }
+    decode_detached_payload(raw)
+}
+
+/// Decodes a `KeyringData` from `meta_id`.
+pub fn SdMetaStore.get_keyring(ms: SdMetaStore, meta_id: u32) -> Option<KeyringData> {
+    if meta_id == 0u32 { return .None }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(raw) = patch.get_payload(COMP_KEY_KEYRING) else { return .None }
+    decode_keyring_payload(raw)
+}
+
+/// Decodes a `ControllerBinding` from `meta_id`.
+pub fn SdMetaStore.get_binding(ms: SdMetaStore, meta_id: u32) -> Option<ControllerBinding> {
+    if meta_id == 0u32 { return .None }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(raw) = patch.get_payload(COMP_KEY_BINDING) else { return .None }
+    decode_binding_payload(raw)
+}
+
+/// Decodes a `FrameData` from `meta_id`.
+pub fn SdMetaStore.get_frame(ms: SdMetaStore, meta_id: u32) -> Option<FrameData> {
+    if meta_id == 0u32 { return .None }
+    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(raw) = patch.get_payload(COMP_KEY_FRAME) else { return .None }
+    decode_frame_payload(raw)
+}
+
+/// Mirrors one Blood-range `meta_id` to the JVM host via `WorldWrite.component_intern`.
+pub fn SdMetaStore.mirror_to_host(ms: SdMetaStore, meta_id: u32) -> bool needs { marrow.WorldWrite } {
+    if meta_id == 0u32 || meta_id < component.BLOOD_META_ID_MIN {
+        return true
+    }
+    let .Some(raw) = ms.table.lookup_by_id(meta_id) else {
+        return false
+    }
+    let .Some(wrapped) = wrap_sd_mcp1_for_host(raw) else {
+        return false
+    }
+    if wrapped.len() == 0u64 || wrapped.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, wrapped.view_of())
+}
+
+/// Re-mirrors all persisted Blood-range `meta_id`s to the JVM host on `on_world_load`.
+pub fn SdMetaStore.mirror_all_to_host(ms: SdMetaStore) -> u32 needs { marrow.WorldWrite } {
+    let ids: Vec<u32> = ms.table.iter_ids_sorted()
+    let ok: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ms.mirror_to_host(ids[i]) { ok += 1u32 }
+        i += 1u64
+    }
+    ok
+}
+
+/// Encodes `w` and `ms` into a CRC-32-protected `SDW1` binary save blob.
+/// Never encodes transient UI/screen state (prevents ghost screens on reload).
+pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_u32_le(SD_SAVE_MAGIC)
+    b.push_u16_le(SD_SAVE_VERSION)
+    b.push_u16_le(0u16)
+
+    // 1. Drawers
+    b.push_u32_le(w.drawers.len().to_u32())
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        cdc_w_coord(mut b, w.drawers[i].pos)
+        cdc_w_drawer_body(mut b, w.drawers[i])
+        i += 1u64
+    }
+    // 2. Trims
+    b.push_u32_le(w.trims.len().to_u32())
+    let ti: u64 = 0u64
+    while ti < w.trims.len() {
+        cdc_w_coord(mut b, w.trims[ti].pos)
+        b.push_u32_le(w.trims[ti].block_idx)
+        cdc_w_frame(mut b, w.trims[ti].frame)
+        ti += 1u64
+    }
+    // 3. Controllers
+    b.push_u32_le(w.controllers.len().to_u32())
+    let ci: u64 = 0u64
+    while ci < w.controllers.len() {
+        cdc_w_coord(mut b, w.controllers[ci].pos)
+        b.push_u32_le(w.controllers[ci].block_idx)
+        b.push_byte(w.controllers[ci].facing)
+        cdc_w_frame(mut b, w.controllers[ci].frame)
+        ci += 1u64
+    }
+    // 4. Controller IOs
+    b.push_u32_le(w.ios.len().to_u32())
+    let ii: u64 = 0u64
+    while ii < w.ios.len() {
+        cdc_w_coord(mut b, w.ios[ii].pos)
+        b.push_u32_le(w.ios[ii].block_idx)
+        cdc_w_frame(mut b, w.ios[ii].frame)
+        ii += 1u64
+    }
+    // 5. Framing tables
+    b.push_u32_le(w.tables.len().to_u32())
+    let fi: u64 = 0u64
+    while fi < w.tables.len() {
+        cdc_w_coord(mut b, w.tables[fi].pos)
+        b.push_byte(w.tables[fi].facing)
+        let s: u64 = 0u64
+        while s < 4u64 {
+            cdc_w_stack(mut b, w.tables[fi].inputs[s])
+            s += 1u64
+        }
+        fi += 1u64
+    }
+    // 6. Key buttons
+    b.push_u32_le(w.buttons.len().to_u32())
+    let bi: u64 = 0u64
+    while bi < w.buttons.len() {
+        cdc_w_coord(mut b, w.buttons[bi].pos)
+        b.push_u32_le(w.buttons[bi].block_idx)
+        b.push_byte(w.buttons[bi].support_face)
+        bi += 1u64
+    }
+    // 7. Interned mod MCP1 entries
+    let mids: Vec<u32> = ms.table.iter_ids_sorted()
+    b.push_u32_le(ms.next_id)
+    b.push_u32_le(mids.len().to_u32())
+    let mi: u64 = 0u64
+    while mi < mids.len() {
+        let mid: u32 = mids[mi]
+        b.push_u32_le(mid)
+        match ms.table.lookup_by_id(mid) {
+            .Some(raw) => {
+                b.push_u32_le(raw.len().to_u32())
+                b.push_bytes(raw)
+            }
+            .None => b.push_u32_le(0u32),
+        }
+        mi += 1u64
+    }
+
+    let crc: u32 = crc32_ieee(b.view_of())
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates an `SDW1` save blob. Fails closed (`.None`) on bad magic,
+/// unknown version, CRC mismatch, truncation, trailing bytes, or out-of-range fields.
+pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaStore)> {
+    if raw.len() < 12u64 || raw.len() > SD_SAVE_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - 4u64
+    let want_crc: u32 = wire.get_u32_le(raw, body_len)
+    let body: [u8] = raw[0u64..body_len]
+    if crc32_ieee(body) != want_crc {
+        return .None
+    }
+    let r: CdcReader = CdcReader { pos: 0u64, ok: true }
+    let magic: u32 = cdc_r_u32(mut r, body)
+    let ver: u16 = cdc_r_u16(mut r, body)
+    let flags: u16 = cdc_r_u16(mut r, body)
+    if !r.ok || magic != SD_SAVE_MAGIC || ver != SD_SAVE_VERSION || flags != 0u16 {
+        return .None
+    }
+    let w: SdWorld = SdWorld.new()
+    let ms: SdMetaStore = SdMetaStore.new()
+
+    let dn: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || dn > SD_SAVE_MAX_NODES { return .None }
+    let i: u32 = 0u32
+    while i < dn && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let d: DrawerNode = cdc_r_drawer_body(mut r, body, pos, cfg)
+        if r.ok { w.drawers.push(d) }
+        i += 1u32
+    }
+
+    let tn: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || tn > SD_SAVE_MAX_NODES { return .None }
+    let ti: u32 = 0u32
+    while ti < tn && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let bidx: u32 = cdc_r_u32(mut r, body)
+        let fd: FrameData = cdc_r_frame(mut r, body)
+        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .Trim { r.ok = false }
+        if r.ok { w.trims.push(TrimNode { pos: pos, block_idx: bidx, frame: fd }) }
+        ti += 1u32
+    }
+
+    let cn: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || cn > SD_SAVE_MAX_NODES { return .None }
+    let ci: u32 = 0u32
+    while ci < cn && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let bidx: u32 = cdc_r_u32(mut r, body)
+        let fac: u8 = cdc_r_u8(mut r, body)
+        let fd: FrameData = cdc_r_frame(mut r, body)
+        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .Controller || !is_horiz_face(fac) {
+            r.ok = false
+        }
+        if r.ok {
+            let cnode: ControllerNode = ControllerNode.new(pos, bidx, fac)
+            cnode.frame = fd
+            w.controllers.push(move cnode)
+        }
+        ci += 1u32
+    }
+
+    let ion: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || ion > SD_SAVE_MAX_NODES { return .None }
+    let ii: u32 = 0u32
+    while ii < ion && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let bidx: u32 = cdc_r_u32(mut r, body)
+        let fd: FrameData = cdc_r_frame(mut r, body)
+        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .ControllerIo { r.ok = false }
+        if r.ok {
+            w.ios.push(ControllerIoNode { pos: pos, block_idx: bidx, frame: fd, bound: ControllerBinding.empty() })
+        }
+        ii += 1u32
+    }
+
+    let fn_cnt: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || fn_cnt > SD_SAVE_MAX_NODES { return .None }
+    let fi: u32 = 0u32
+    while fi < fn_cnt && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let fac: u8 = cdc_r_u8(mut r, body)
+        if !is_horiz_face(fac) { r.ok = false }
+        let tbl: FramingTableNode = FramingTableNode.new(pos, fac)
+        let s: u64 = 0u64
+        while s < 4u64 {
+            tbl.inputs[s] = cdc_r_stack(mut r, body)
+            s += 1u64
+        }
+        if r.ok { w.tables.push(tbl) }
+        fi += 1u32
+    }
+
+    let bn: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || bn > SD_SAVE_MAX_NODES { return .None }
+    let bi: u32 = 0u32
+    while bi < bn && r.ok {
+        let pos: BlockCoord = cdc_r_coord(mut r, body)
+        let bidx: u32 = cdc_r_u32(mut r, body)
+        let sf: u8 = cdc_r_u8(mut r, body)
+        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .KeyButton || sf >= 6u8 { r.ok = false }
+        if r.ok {
+            w.buttons.push(KeyButtonNode { pos: pos, block_idx: bidx, support_face: sf, powered: false, release_tick: 0u64 })
+        }
+        bi += 1u32
+    }
+
+    let next_id: u32 = cdc_r_u32(mut r, body)
+    let mn: u32 = cdc_r_u32(mut r, body)
+    if !r.ok || mn > SD_SAVE_MAX_NODES { return .None }
+    ms.next_id = if is_sd_meta_id(next_id) { next_id } else { SD_META_ID_MIN }
+    let mi: u32 = 0u32
+    while mi < mn && r.ok {
+        let mid: u32 = cdc_r_u32(mut r, body)
+        let plen: u32 = cdc_r_u32(mut r, body)
+        if !r.ok || !is_sd_meta_id(mid) || plen.to_u64() > 65_536u64 || body.len() - r.pos < plen.to_u64() {
+            return .None
+        }
+        let slice: [u8] = body[r.pos..(r.pos + plen.to_u64())]
+        r.pos += plen.to_u64()
+        if plen > 0u32 {
+            if !ms.table.insert_with_id(mid, slice) {
+                return .None
+            }
+        }
+        mi += 1u32
+    }
+
+    if !r.ok || r.pos != body.len() {
+        return .None
+    }
+    w.rebuild_indices()
+    .Some((move w, move ms))
+}
+
+/// Decoded client-to-server packet (never carries client-supplied item stacks or counts).
+@derive(Copy, Eq)
+pub enum SdC2sPacket {
+    /// Updates the sender's `invert_shift` and `invert_click` preferences.
+    PlayerPrefs { pub prefs: PlayerPrefs }
+    /// Requests a server-authoritative click on the sender's currently open screen.
+    ScreenClick {
+        /// Expected open screen session token (prevents stale-screen clicks).
+        pub session_id: u32
+        /// Target region (`REGION_*`).
+        pub zone: u8
+        /// Slot index within `region`.
+        pub slot: u8
+        /// Click action (`CLICK_*`).
+        pub action: u8
+        /// Auxiliary argument (hotbar slot `0..=8` or drop-full `0..=1`).
+        pub arg: u8
+    }
+    /// Requests closing the sender's active screen and refunding any carried stack.
+    ScreenClose { pub session_id: u32 }
+}
+
+/// Encodes `SdC2sPacket` into a compact wire buffer.
+pub fn encode_c2s(pkt: SdC2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    match pkt {
+        .PlayerPrefs { prefs } => {
+            b.push_byte(PKT_C2S_PLAYER_PREFS)
+            b.push_byte(if prefs.invert_shift { 1u8 } else { 0u8 })
+            b.push_byte(if prefs.invert_click { 1u8 } else { 0u8 })
+        }
+        .ScreenClick { session_id, zone, slot, action, arg } => {
+            b.push_byte(PKT_C2S_SCREEN_CLICK)
+            b.push_u32_le(session_id)
+            b.push_byte(zone)
+            b.push_byte(slot)
+            b.push_byte(action)
+            b.push_byte(arg)
+        }
+        .ScreenClose { session_id } => {
+            b.push_byte(PKT_C2S_SCREEN_CLOSE)
+            b.push_u32_le(session_id)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly decodes and validates an untrusted `SdC2sPacket`.
+@budget(max_heap_allocs: 0)
+pub fn decode_c2s(raw: [u8]) -> Option<SdC2sPacket> {
+    if raw.len() == 0u64 || raw.len() > SD_NET_MAX_C2S_BYTES {
+        return .None
+    }
+    match raw[0u64] {
+        1u8 => {
+            if raw.len() != 3u64 || raw[1u64] > 1u8 || raw[2u64] > 1u8 {
+                return .None
+            }
+            .Some(.PlayerPrefs { prefs: PlayerPrefs { invert_shift: raw[1u64] == 1u8, invert_click: raw[2u64] == 1u8 } })
+        }
+        2u8 => {
+            if raw.len() != 9u64 { return .None }
+            let sid: u32 = wire.get_u32_le(raw, 1u64)
+            let reg: u8 = raw[5u64]
+            let sl: u8 = raw[6u64]
+            let act: u8 = raw[7u64]
+            let arg: u8 = raw[8u64]
+            if sid == 0u32 || act > CLICK_PICKUP_ALL_MATCHING { return .None }
+            let max_sl: u8 = match reg {
+                0u8 => 4u8,
+                1u8 => 7u8,
+                2u8 => 36u8,
+                3u8 => 5u8,
+                _ => return .None,
+            }
+            if sl >= max_sl { return .None }
+            if act == CLICK_HOTBAR_SWAP && arg > 8u8 { return .None }
+            if act == CLICK_DROP && arg > 1u8 { return .None }
+            if act != CLICK_HOTBAR_SWAP && act != CLICK_DROP && arg != 0u8 { return .None }
+            .Some(.ScreenClick { session_id: sid, zone: reg, slot: sl, action: act, arg: arg })
+        }
+        3u8 => {
+            if raw.len() != 5u64 { return .None }
+            let sid: u32 = wire.get_u32_le(raw, 1u64)
+            if sid == 0u32 { return .None }
+            .Some(.ScreenClose { session_id: sid })
+        }
+        _ => .None,
+    }
+}
+
+/// Encodes an S2C `CountUpdate` packet (26 bytes).
+pub fn encode_s2c_count_update(pos: BlockCoord, slot: u8, count: i64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(26u64)
+    b.push_byte(PKT_S2C_COUNT_UPDATE)
+    cdc_w_coord(mut b, pos)
+    b.push_byte(slot)
+    b.push_u64_le(cdc_i64_to_u64(if count < 0i64 { 0i64 } else { count }))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an S2C `CountUpdate` packet.
+@budget(max_heap_allocs: 0)
+pub fn decode_s2c_count_update(raw: [u8]) -> Option<(BlockCoord, u8, i64)> {
+    if raw.len() != 26u64 || raw[0u64] != PKT_S2C_COUNT_UPDATE {
+        return .None
+    }
+    let r: CdcReader = CdcReader { pos: 1u64, ok: true }
+    let pos: BlockCoord = cdc_r_coord(mut r, raw)
+    let slot: u8 = cdc_r_u8(mut r, raw)
+    let cnt: i64 = cdc_r_i64(mut r, raw)
+    if !r.ok || slot >= 4u8 || cnt < 0i64 || cnt > SD_I32_MAX {
+        return .None
+    }
+    .Some((pos, slot, cnt))
+}

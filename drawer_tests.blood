@@ -1,0 +1,199 @@
+namespace storagedrawers
+
+// Unit and zero-alloc tests for `drawer.blood`.
+
+priv fn dt_upg(k: UpgradeKind) -> UpgradeEntry {
+    UpgradeEntry { kind: k, meta_id: 0u32, binding: ControllerBinding.empty() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dt_hot_path_zero_alloc(
+    mut d: DrawerNode,
+    stone: u64,
+    cfg: SdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    cr: CompTierRegistry,
+) -> bool {
+    let r: InsertResult = d.insert_slot(0u64, SdStack.new(stone, 0u32, 64u16, 100i64), true, false, false, cfg, ids, ic, cr, false)
+    if r.accepted != 100i64 { return false }
+    let out: SdStack = d.extract_slot(0u64, 36i64, false)
+    if out.count != 36i64 { return false }
+    let sig: u8 = d.redstone_level(cfg)
+    let sl: i32 = face_slot_from_hit(.StandardDrawer, 1u8, 3u8, 3u8, 0.5f32, 0.5f32, 0.9f32)
+    d.slot_stored_count(0u64) == 64i64 && sig == 0u8 && sl == 0i32
+}
+
+test "sd_standard_drawer_capacities_upgrades_and_zero_alloc" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let stone: u64 = content.id_hash_full("minecraft:cobblestone")
+    let pearl: u64 = content.id_hash_full("minecraft:ender_pearl")
+    let pos: BlockCoord = BlockCoord.new(0i32, 1i32, 64i32, 2i32)
+
+    // Full 1x1 = 32 stacks = 2048 items (for 64-stack).
+    let d: DrawerNode = DrawerNode.new(pos, 0u32, content.FACE_SOUTH, cfg)
+    assert d.slot_max_capacity(0u64, cfg) == 2048i64
+    assert dt_hot_path_zero_alloc(mut d, stone, cfg, ids, ic, cr)
+
+    // Additive storage upgrades: obsidian(2) + iron(8) = 10x -> 320 stacks = 20480.
+    assert d.add_upgrade(dt_upg(.StorageObsidian), cfg) == .Added
+    assert d.upgrades.storage_mult == 2i64
+    assert d.add_upgrade(dt_upg(.StorageIron), cfg) == .Added
+    assert d.upgrades.storage_mult == 10i64
+    assert d.slot_max_capacity(0u64, cfg) == 20_480i64
+
+    // Fill to 10,000: cannot remove iron (leaving 2x = 4096), CAN remove obsidian (leaving 8x = 16384),
+    // and CAN directly swap iron -> gold (2+16=18x), CANNOT swap iron -> copper (2+4=6x = 12288 -> actually fits!).
+    let r: InsertResult = d.insert_slot(0u64, SdStack.new(stone, 0u32, 64u16, 9936i64), false, false, false, cfg, ids, ic, cr, false)
+    assert r.stored == 9936i64 && d.slot_stored_count(0u64) == 10_000i64
+    assert !d.can_remove_upgrade(1u64, cfg)
+    assert d.can_remove_upgrade(0u64, cfg)
+    assert !d.can_set_upgrade(1u64, .StorageObsidian, cfg) // 2+2=4x = 8192 < 10000
+    assert d.can_set_upgrade(1u64, .StorageCopper, cfg)    // 2+4=6x = 12288 >= 10000
+    assert d.set_upgrade(1u64, dt_upg(.StorageGold), cfg) is .Some(_)
+    assert d.upgrades.storage_mult == 18i64
+
+    // Cannot add OneStack while 10,000 > 1 * 18 * 64 = 1152.
+    assert d.add_upgrade(dt_upg(.OneStack), cfg) == .CannotAdd
+
+    // Duplicate group rejection (void, redstone, creative).
+    assert d.add_upgrade(dt_upg(.Void), cfg) == .Added
+    assert d.add_upgrade(dt_upg(.Void), cfg) == .CannotAdd
+    assert d.add_upgrade(dt_upg(.RedstoneCombined), cfg) == .Added
+    assert d.add_upgrade(dt_upg(.RedstoneMax), cfg) == .CannotAdd
+    assert d.add_upgrade(dt_upg(.CreativeStorage), cfg) == .Added
+    assert d.add_upgrade(dt_upg(.CreativeVending), cfg) == .CannotAdd
+    assert d.slot_max_capacity(0u64, cfg) == SD_I32_MAX
+
+    // Cannot remove CreativeStorage if count exceeds normal cap.
+    let _ = d.insert_slot(0u64, SdStack.new(stone, 0u32, 64u16, 1_000_000i64), false, false, false, cfg, ids, ic, cr, false)
+    assert !d.can_remove_upgrade(4u64, cfg)
+
+    // Half 2x2 with 16-stack ender pearls: 4 stacks * 16 = 64.
+    let h4: DrawerNode = DrawerNode.new(pos, 5u32, content.FACE_NORTH, cfg)
+    let rp: InsertResult = h4.insert_slot(2u64, SdStack.new(pearl, 0u32, 16u16, 100i64), true, false, false, cfg, ids, ic, cr, false)
+    assert rp.accepted == 64i64 && rp.stored == 64i64 && rp.voided == 0i64
+    // Add void upgrade: overflow is accepted and tracked as voided.
+    assert h4.add_upgrade(dt_upg(.Void), cfg) == .Added
+    let rv: InsertResult = h4.insert_slot(2u64, SdStack.new(pearl, 0u32, 16u16, 50i64), false, false, false, cfg, ids, ic, cr, false)
+    assert rv.accepted == 50i64 && rv.stored == 0i64 && rv.voided == 50i64
+    assert h4.slot_stored_count(2u64) == 64i64
+
+    // Default storeDenyList blocks creative_vending_upgrade, and filled drawers cannot nest.
+    let vend_h: u64 = ids.item_hash(10u32)
+    assert h4.insert_slot(0u64, SdStack.new(vend_h, 0u32, 64u16, 1i64), true, false, false, cfg, ids, ic, cr, false).accepted == 0i64
+    assert h4.insert_slot(0u64, SdStack.new(ids.block_hash(0u32), SD_META_ID_MIN, 1u16, 1i64), true, false, false, cfg, ids, ic, cr, true).accepted == 0i64
+    assert h4.insert_slot(0u64, SdStack.new(ids.item_hash(ITM_DETACHED_FULL), SD_META_ID_MIN, 1u16, 1i64), true, false, false, cfg, ids, ic, cr, false).accepted == 0i64
+}
+
+test "sd_redstone_combined_min_max_and_magnet_math" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let a: u64 = content.id_hash_full("minecraft:dirt")
+    let b: u64 = content.id_hash_full("minecraft:sand")
+    // Full 1x2: 16 stacks = 1024 per slot.
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), 1u32, content.FACE_NORTH, cfg)
+    assert d.add_upgrade(dt_upg(.RedstoneCombined), cfg) == .Added
+    assert d.redstone_level(cfg) == 0u8
+    let _ = d.insert_slot(0u64, SdStack.new(a, 0u32, 64u16, 1024i64), true, false, false, cfg, ids, ic, cr, false)
+    // Slot 0 = 1.0, slot 1 = 0.0 -> avg 0.5 -> ceil(7.0) = 7.
+    assert d.redstone_level(cfg) == 7u8
+    assert d.set_upgrade(0u64, dt_upg(.RedstoneMax), cfg) is .Some(_)
+    assert d.redstone_level(cfg) == 15u8
+    assert d.set_upgrade(0u64, dt_upg(.RedstoneMin), cfg) is .Some(_)
+    assert d.redstone_level(cfg) == 0u8
+    let _ = d.insert_slot(1u64, SdStack.new(b, 0u32, 64u16, 1i64), true, false, false, cfg, ids, ic, cr, false)
+    assert d.redstone_level(cfg) == 1u8
+    let _ = d.insert_slot(1u64, SdStack.new(b, 0u32, 64u16, 1023i64), false, false, false, cfg, ids, ic, cr, false)
+    assert d.redstone_level(cfg) == 15u8
+
+    // Magnet additive + clamping to [24, 8, 0] + fastest tier speed.
+    assert d.add_upgrade(dt_upg(.Magnet1), cfg) == .Added
+    assert d.add_upgrade(dt_upg(.Magnet3), cfg) == .Added
+    assert d.upgrades.magnet_range == [9i32, 4i32, 0i32]
+    assert d.upgrades.magnet_active_rate == 5u32
+    assert d.add_upgrade(dt_upg(.Magnet3), cfg) == .Added
+    assert d.add_upgrade(dt_upg(.Magnet3), cfg) == .Added
+    assert d.upgrades.magnet_range == [24i32, 8i32, 0i32]
+}
+
+test "sd_keys_ownership_detached_retrim_repartition_keyring_and_left_click" {
+    let cfg: SdConfig = SdConfig.defaults()
+    cfg.detached_heavy = true
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cr: CompTierRegistry = CompTierRegistry.new(cfg)
+    let iron: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let alice: PlayerUuid = PlayerUuid.of(1u64, 10u64)
+    let bob: PlayerUuid = PlayerUuid.of(2u64, 20u64)
+
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), 0u32, content.FACE_SOUTH, cfg)
+    let _ = d.insert_slot(0u64, SdStack.new(iron, 77u32, 64u16, 100i64), true, false, false, cfg, ids, ic, cr, false)
+
+    // Personal key ownership + anti-grief + admin unlock.
+    assert d.apply_key(.Personal, alice, cfg)
+    assert d.attrs.has_access(cfg, alice)
+    assert !d.attrs.has_access(cfg, bob)
+    assert !d.apply_key(.Drawer, bob, cfg)
+    assert !d.apply_key(.Personal, bob, cfg)
+    // Bob left-click is blocked and cancels break.
+    let lc_bob: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.5f32, 0.5f32, 1.0f32, false, PlayerPrefs.default_prefs(), bob, 10u64, cfg)
+    assert lc_bob.cancel_break && lc_bob.extracted.is_empty()
+    // Alice left-click extracts 1, debounce blocks tick 11, Shift+LMB at tick 15 extracts 64 (preserving meta_id=77!).
+    let lc1: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.5f32, 0.5f32, 1.0f32, false, PlayerPrefs.default_prefs(), alice, 10u64, cfg)
+    assert lc1.cancel_break && lc1.extracted.count == 1i64 && lc1.extracted.meta_id == 77u32
+    let lc_deb: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.5f32, 0.5f32, 1.0f32, false, PlayerPrefs.default_prefs(), alice, 11u64, cfg)
+    assert lc_deb.cancel_break && lc_deb.extracted.is_empty()
+    let lc_sh: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.5f32, 0.5f32, 1.0f32, true, PlayerPrefs.default_prefs(), alice, 15u64, cfg)
+    assert lc_sh.cancel_break && lc_sh.extracted.count == 64i64 && lc_sh.extracted.meta_id == 77u32
+    // invertShift: non-sneaking extracts full remaining 35!
+    let lc_inv: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.5f32, 0.5f32, 1.0f32, false, PlayerPrefs { invert_shift: true, invert_click: false }, alice, 20u64, cfg)
+    assert lc_inv.extracted.count == 35i64
+    // Clicking outer trim does NOT cancel break.
+    let lc_trim: LeftClickOutcome = drawer_left_click_extract(mut d, 3u8, 0.02f32, 0.5f32, 1.0f32, false, PlayerPrefs.default_prefs(), alice, 25u64, cfg)
+    assert !lc_trim.cancel_break
+    // Admin unlock clears ownership.
+    assert d.apply_key(.PersonalUnlock, bob, cfg)
+    assert d.attrs.has_access(cfg, bob)
+
+    // Priority key cycle: 0 -> 1 -> 2 -> -1 -> -2 -> 0.
+    assert d.apply_key(.Priority0, alice, cfg) && d.attrs.priority == 1i8
+    assert d.apply_key(.Priority0, alice, cfg) && d.attrs.priority == 2i8
+    assert d.apply_key(.Priority0, alice, cfg) && d.attrs.priority == -1i8
+    assert d.apply_key(.Priority0, alice, cfg) && d.attrs.priority == -2i8
+    assert d.apply_key(.Priority0, alice, cfg) && d.attrs.priority == 0i8
+
+    // Detached drawer pull & return + heavy flag + portability exemption.
+    let _ = d.insert_slot(0u64, SdStack.new(iron, 77u32, 64u16, 10i64), true, false, false, cfg, ids, ic, cr, false)
+    let .Some(dd) = d.pull_slot(0u64, cfg) else { assert false; return }
+    assert dd.count == 10i64 && dd.meta_id == 77u32 && dd.is_heavy && d.has_missing_slots()
+    assert d.insert_slot(0u64, SdStack.new(iron, 77u32, 64u16, 1i64), true, false, false, cfg, ids, ic, cr, false).accepted == 0i64
+    assert d.return_slot(0u64, dd, cfg)
+    assert !d.has_missing_slots() && d.slot_stored_count(0u64) == 10i64
+
+    // Retrim oak -> spruce, repartition 1x1 (10) -> 2x2 (3, 3, 2, 2).
+    assert d.retrim(BLK_WOOD_TRIM_BASE + 1u32)
+    assert block_spec(d.block_idx).wood == 1u8
+    let .Some(spruce_4) = wood_drawer_block_idx(1u8, 4u8, false) else { assert false; return }
+    assert d.repartition(spruce_4, cfg)
+    assert d.slot_stored_count(0u64) + d.slot_stored_count(1u64) + d.slot_stored_count(2u64) + d.slot_stored_count(3u64) == 10i64
+    assert d.slot_stored_count(0u64) == 3i64 && d.slot_stored_count(3u64) == 2i64
+
+    // Keyring insert, dedup, rotate, remove_one.
+    let kr: KeyringData = KeyringData.empty()
+    assert kr.try_insert(.Drawer)
+    assert !kr.try_insert(.Drawer)
+    assert kr.try_insert(.Quantify)
+    assert kr.try_insert(.Shroud)
+    assert kr.active_key() == .Shroud
+    assert kr.rotate() == .Quantify
+    assert kr.rotate() == .Drawer
+    assert kr.rotate() == .Shroud
+    assert kr.remove_one() == .Some(.Shroud)
+    assert kr.len == 2u8 && kr.active_key() == .Quantify
+}

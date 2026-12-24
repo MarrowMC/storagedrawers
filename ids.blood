@@ -1,0 +1,1161 @@
+namespace storagedrawers
+
+// Canonical registry identifiers, block/item classification tables, lookup helpers,
+// and Storage Drawers count formatters for all 107 blocks and 166 items in
+// upstream Storage Drawers 26.3.0.2 (commit 3af5f8e81e381b3aa4c58113362e57b69c3e7e8a).
+
+/// Canonical Minecraft resource namespace and Marrow mod ID.
+pub const SD_NS: str = "storagedrawers"
+
+/// Creative tab path (`storagedrawers:storagedrawers`).
+pub const SD_TAB_PATH: str = "storagedrawers"
+
+/// Creative tab title translation key.
+pub const SD_TAB_TITLE_KEY: str = "itemGroup.storagedrawers"
+
+/// Creative tab icon item path (`storagedrawers:oak_full_drawers_2`).
+pub const SD_TAB_ICON_PATH: str = "oak_full_drawers_2"
+
+/// Number of vanilla wood variants supported by upstream 26.3.0.2.
+pub const WOOD_COUNT: u32 = 12u32
+
+/// Number of real placeable blocks (72 wood drawers + 12 wood trims + 4 compacting
+/// + 2 controller + 1 framing table + 3 key buttons + 13 framed blocks).
+pub const SD_BLOCK_COUNT: u32 = 107u32
+
+/// Number of standalone (non-block) items.
+pub const SD_STANDALONE_ITEM_COUNT: u32 = 59u32
+
+/// Total number of registered items (107 block items + 59 standalone items).
+pub const SD_TOTAL_ITEM_COUNT: u32 = 166u32
+
+/// Number of items shown in the `storagedrawers:storagedrawers` creative tab
+/// (166 total minus 13 framed blocks minus 21 hidden variant items).
+pub const SD_CREATIVE_TAB_ITEM_COUNT: u32 = 132u32
+
+/// Number of upgrade slots on every drawer block.
+pub const UPGRADE_SLOT_COUNT: u64 = 7u64
+
+/// Maximum drawer storage slots on any single block (2x2 drawer).
+pub const MAX_DRAWER_SLOTS: u64 = 4u64
+
+/// Maximum compacting tiers on any compacting drawer block.
+pub const MAX_COMP_TIERS: u64 = 3u64
+
+/// Maximum stored item count per slot (matches Java `Integer.MAX_VALUE`).
+pub const SD_I32_MAX: i64 = 2_147_483_647i64
+
+/// Double-click window in server game ticks (matches upstream `< 10`).
+pub const DOUBLE_CLICK_TICKS: u64 = 10u64
+
+/// Key button press duration in server game ticks (matches upstream `10`).
+pub const KEY_BUTTON_TICKS: u64 = 10u64
+
+/// Key cooldown in server game ticks (matches upstream `5`).
+pub const KEY_COOLDOWN_TICKS: u64 = 5u64
+
+/// Periodic controller cache refresh interval in server ticks (matches upstream `100`).
+pub const CONTROLLER_REFRESH_TICKS: u64 = 100u64
+
+/// Periodic heavy-drawer and remote-binding player check interval in ticks (`60`).
+pub const PLAYER_CHECK_TICKS: u64 = 60u64
+
+/// Sentinel wood index representing non-wood or framed blocks.
+pub const WOOD_NONE: u8 = 255u8
+
+/// Sentinel wood index for framed standard drawers and framed trim.
+pub const WOOD_FRAMED: u8 = 254u8
+
+/// Block index start for the 72 wooden standard drawers (`0..72`).
+pub const BLK_WOOD_DRAWER_BASE: u32 = 0u32
+/// Block index start for the 12 wooden trims (`72..84`).
+pub const BLK_WOOD_TRIM_BASE: u32 = 72u32
+/// Block index for `compacting_drawers_2`.
+pub const BLK_COMP_2: u32 = 84u32
+/// Block index for `compacting_drawers_3`.
+pub const BLK_COMP_3: u32 = 85u32
+/// Block index for `compacting_half_drawers_2`.
+pub const BLK_COMP_HALF_2: u32 = 86u32
+/// Block index for `compacting_half_drawers_3`.
+pub const BLK_COMP_HALF_3: u32 = 87u32
+/// Block index for `controller`.
+pub const BLK_CONTROLLER: u32 = 88u32
+/// Block index for `controller_io`.
+pub const BLK_CONTROLLER_IO: u32 = 89u32
+/// Block index for `framing_table`.
+pub const BLK_FRAMING_TABLE: u32 = 90u32
+/// Block index for `keybutton_drawer`.
+pub const BLK_KEYBTN_DRAWER: u32 = 91u32
+/// Block index for `keybutton_quantify`.
+pub const BLK_KEYBTN_QUANTIFY: u32 = 92u32
+/// Block index for `keybutton_concealment`.
+pub const BLK_KEYBTN_CONCEALMENT: u32 = 93u32
+/// Block index start for the 6 framed standard drawers (`94..100`).
+pub const BLK_FRAMED_DRAWER_BASE: u32 = 94u32
+/// Block index for `framed_compacting_drawers_2`.
+pub const BLK_FRAMED_COMP_2: u32 = 100u32
+/// Block index for `framed_compacting_drawers_3`.
+pub const BLK_FRAMED_COMP_3: u32 = 101u32
+/// Block index for `framed_compacting_half_drawers_2`.
+pub const BLK_FRAMED_COMP_HALF_2: u32 = 102u32
+/// Block index for `framed_compacting_half_drawers_3`.
+pub const BLK_FRAMED_COMP_HALF_3: u32 = 103u32
+/// Block index for `framed_trim`.
+pub const BLK_FRAMED_TRIM: u32 = 104u32
+/// Block index for `framed_controller`.
+pub const BLK_FRAMED_CONTROLLER: u32 = 105u32
+/// Block index for `framed_controller_io`.
+pub const BLK_FRAMED_CONTROLLER_IO: u32 = 106u32
+
+/// Functional category of a registered Storage Drawers block.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// Standard 1x1, 1x2, or 2x2 drawer (full or half depth, wood or framed).
+    StandardDrawer
+    /// Compacting 2-tier or 3-tier drawer (full or half depth, stone or framed).
+    CompactingDrawer
+    /// Decorative network-connecting trim block (wood or framed).
+    Trim
+    /// Drawer network controller (stone or framed).
+    Controller
+    /// Drawer network controller IO proxy (stone or framed).
+    ControllerIo
+    /// Two-block-wide framing table.
+    FramingTable
+    /// Wall/floor/ceiling key button bound to an adjacent controller or controller IO.
+    KeyButton
+}
+
+/// Key button variant.
+@derive(Copy, Eq)
+pub enum KeyButtonKind {
+    /// Not a key button.
+    None
+    /// Toggles lock state across the attached controller network.
+    Drawer
+    /// Toggles quantity label display across the attached controller network.
+    Quantify
+    /// Toggles item concealment across the attached controller network.
+    Concealment
+}
+
+/// Redstone upgrade evaluation mode.
+@derive(Copy, Eq)
+pub enum RedstoneMode {
+    /// No redstone upgrade installed.
+    None
+    /// Average fill ratio across all enabled drawer slots.
+    Combined
+    /// Maximum fill ratio across all enabled drawer slots.
+    Max
+    /// Minimum fill ratio across all enabled drawer slots.
+    Min
+}
+
+/// Upgrade item variant.
+@derive(Copy, Eq)
+pub enum UpgradeKind {
+    /// Empty or non-upgrade item.
+    None
+    /// Storage tier 1 (obsidian, default 2x).
+    StorageObsidian
+    /// Storage tier 2 (copper, default 4x).
+    StorageCopper
+    /// Storage tier 3 (iron, default 8x).
+    StorageIron
+    /// Storage tier 4 (gold, default 16x).
+    StorageGold
+    /// Storage tier 5 (emerald, default 64x).
+    StorageEmerald
+    /// Storage tier 6 (diamond, default 256x).
+    StorageDiamond
+    /// Storage tier 7 (netherite, default 2048x).
+    StorageNetherite
+    /// Restricts effective base drawer capacity to 1 stack.
+    OneStack
+    /// Accepts and discards matching overflow items when full.
+    Void
+    /// Raises slot capacity to `Integer.MAX_VALUE`.
+    CreativeStorage
+    /// Vends infinite copies of stored items and voids inserts.
+    CreativeVending
+    /// Converts equivalent tagged/configured items on insert.
+    Conversion
+    /// Combined fill-level redstone/comparator output.
+    RedstoneCombined
+    /// Minimum-slot fill-level redstone/comparator output.
+    RedstoneMin
+    /// Maximum-slot fill-level redstone/comparator output.
+    RedstoneMax
+    /// Raises rendered label light level.
+    Illumination
+    /// Renders front-face fill-level indicator bar.
+    FillLevel
+    /// Balances matching items evenly across slots/network.
+    BalanceFill
+    /// Exempts filled drawers and pulled drawers from `heavyDrawers` slowness.
+    Portability
+    /// Collects matching dropped items from directly above the drawer.
+    Hopper
+    /// Magnet upgrade tier 1.
+    Magnet1
+    /// Magnet upgrade tier 2.
+    Magnet2
+    /// Magnet upgrade tier 3.
+    Magnet3
+    /// Unbound single-drawer remote controller upgrade.
+    Remote
+    /// Bound single-drawer remote controller upgrade.
+    RemoteBound
+    /// Unbound group remote controller upgrade.
+    RemoteGroup
+    /// Bound group remote controller upgrade.
+    RemoteGroupBound
+}
+
+/// Key and drawer-puller tool variant.
+@derive(Copy, Eq)
+pub enum KeyKind {
+    /// Not a key item.
+    None
+    /// Locks/unlocks drawer slots (`LOCK_POPULATED` and `LOCK_EMPTY`).
+    Drawer
+    /// Toggles front-face quantity display.
+    Quantify
+    /// Toggles front-face concealment (shroud).
+    Shroud
+    /// Claims/unclaims drawer with default UUID security provider.
+    Personal
+    /// Claims/unclaims drawer with CoFH security provider key.
+    PersonalCofh
+    /// Claims/unclaims drawer with FTB security provider key.
+    PersonalFtb
+    /// Admin unlock key that clears drawer or network ownership.
+    PersonalUnlock
+    /// Suspends/resumes external automation, hopper, magnet, and balancing.
+    Suspend
+    /// Priority key (cycle mode, level 0).
+    Priority0
+    /// Priority key (+1).
+    PriorityP1
+    /// Priority key (+2).
+    PriorityP2
+    /// Priority key (-1).
+    PriorityN1
+    /// Priority key (-2).
+    PriorityN2
+    /// Pulls an individual standard drawer slot out as a detached drawer item.
+    Puller
+}
+
+/// Standalone item category.
+@derive(Copy, Eq)
+pub enum StandaloneKind {
+    /// Drawer upgrade item.
+    Upgrade
+    /// Crafting-only `upgrade_template`.
+    UpgradeTemplate
+    /// Empty `detached_drawer` item.
+    DetachedEmpty
+    /// Populated `detached_drawer_full` item (`max_stack = 1`).
+    DetachedFull
+    /// Key or drawer puller item.
+    Key
+    /// Keyring item (`max_stack = 1`), optionally holding an active `KeyKind`.
+    Keyring
+}
+
+/// Static descriptor for one of the 107 Storage Drawers blocks.
+@derive(Copy, Eq)
+pub struct BlockSpec {
+    /// Dense zero-based index in `0..SD_BLOCK_COUNT`.
+    pub idx: u32
+    /// Functional block kind.
+    pub kind: BlockKind
+    /// Wood index `0..12`, `WOOD_FRAMED`, or `WOOD_NONE`.
+    pub wood: u8
+    /// Drawer slot/tier count (`1`, `2`, `3`, `4`, or `0` for non-drawers).
+    pub slots: u8
+    /// True for half-depth (8 px) drawers.
+    pub half: bool
+    /// True for framed blocks (hidden from creative tab).
+    pub framed: bool
+    /// True for stone-based blocks (compacting, controller, controller_io, keybutton).
+    pub stone: bool
+    /// Key button subtype (only non-`None` for `BlockKind.KeyButton`).
+    pub key_btn: KeyButtonKind
+}
+
+/// Static descriptor for one of the 59 standalone items.
+@derive(Copy, Eq)
+pub struct StandaloneSpec {
+    /// Dense zero-based index in `0..SD_STANDALONE_ITEM_COUNT`.
+    pub idx: u32
+    /// Item category.
+    pub kind: StandaloneKind
+    /// Upgrade subtype when `kind == .Upgrade`.
+    pub upgrade: UpgradeKind
+    /// Key subtype when `kind == .Key` or active key when `kind == .Keyring`.
+    pub key: KeyKind
+    /// Maximum stack size (`1` or `64`).
+    pub max_stack: u16
+    /// True when excluded from the creative tab.
+    pub hidden: bool
+}
+
+/// Precomputed `xxh64` lookup table for fast O(1) block and item classification.
+pub struct IdCatalog {
+    /// `xxh64("storagedrawers:<path>")` for each block index `0..107`.
+    pub block_hashes: Vec<u64>
+    /// `xxh64("storagedrawers:<path>")` for each standalone item index `0..59`.
+    pub item_hashes: Vec<u64>
+    /// Map from block `xxh64` to block index `0..107`.
+    pub block_by_hash: Map<u64, u32>
+    /// Map from standalone item `xxh64` to standalone item index `0..59`.
+    pub item_by_hash: Map<u64, u32>
+    /// Map from folded `id28` to full 64-bit `xxh64` for all 166 mod items.
+    pub mod_hash_by_id28: Map<u32, u64>
+}
+
+/// Returns the canonical path prefix for wood index `0..12`.
+pub fn wood_name(wood: u8) -> str {
+    match wood {
+        0u8 => "oak",
+        1u8 => "spruce",
+        2u8 => "birch",
+        3u8 => "jungle",
+        4u8 => "acacia",
+        5u8 => "dark_oak",
+        6u8 => "mangrove",
+        7u8 => "cherry",
+        8u8 => "bamboo",
+        9u8 => "crimson",
+        10u8 => "warped",
+        11u8 => "pale_oak",
+        _ => "oak",
+    }
+}
+
+/// Returns the English display label for wood index `0..12` or `WOOD_FRAMED`.
+pub fn wood_display_name(wood: u8) -> str {
+    match wood {
+        0u8 => "Oak",
+        1u8 => "Spruce",
+        2u8 => "Birch",
+        3u8 => "Jungle",
+        4u8 => "Acacia",
+        5u8 => "Dark Oak",
+        6u8 => "Mangrove",
+        7u8 => "Cherry",
+        8u8 => "Bamboo",
+        9u8 => "Crimson",
+        10u8 => "Warped",
+        11u8 => "Pale Oak",
+        254u8 => "Framed",
+        _ => "Storage",
+    }
+}
+
+/// Returns the `0..6` sub-variant suffix for a standard drawer (`full 1/2/4`, `half 1/2/4`).
+priv fn ids_drawer_suffix(sub: u32) -> str {
+    match sub {
+        0u32 => "_full_drawers_1",
+        1u32 => "_full_drawers_2",
+        2u32 => "_full_drawers_4",
+        3u32 => "_half_drawers_1",
+        4u32 => "_half_drawers_2",
+        _ => "_half_drawers_4",
+    }
+}
+
+priv fn ids_drawer_slots(sub: u32) -> u8 {
+    match sub % 3u32 {
+        0u32 => 1u8,
+        1u32 => 2u8,
+        _ => 4u8,
+    }
+}
+
+/// Returns the registry path (without `storagedrawers:`) for block index `0..107`.
+pub fn block_path(idx: u32) -> str {
+    if idx < BLK_WOOD_TRIM_BASE {
+        let w: u8 = (idx / 6u32).to_u8()
+        let sub: u32 = idx % 6u32
+        let s: str = wood_name(w).clone()
+        s.push(ids_drawer_suffix(sub))
+        return s
+    }
+    if idx < BLK_COMP_2 {
+        let w: u8 = (idx - BLK_WOOD_TRIM_BASE).to_u8()
+        let s: str = wood_name(w).clone()
+        s.push("_trim")
+        return s
+    }
+    match idx {
+        84u32 => "compacting_drawers_2".clone(),
+        85u32 => "compacting_drawers_3".clone(),
+        86u32 => "compacting_half_drawers_2".clone(),
+        87u32 => "compacting_half_drawers_3".clone(),
+        88u32 => "controller".clone(),
+        89u32 => "controller_io".clone(),
+        90u32 => "framing_table".clone(),
+        91u32 => "keybutton_drawer".clone(),
+        92u32 => "keybutton_quantify".clone(),
+        93u32 => "keybutton_concealment".clone(),
+        94u32 => "framed_full_drawers_1".clone(),
+        95u32 => "framed_full_drawers_2".clone(),
+        96u32 => "framed_full_drawers_4".clone(),
+        97u32 => "framed_half_drawers_1".clone(),
+        98u32 => "framed_half_drawers_2".clone(),
+        99u32 => "framed_half_drawers_4".clone(),
+        100u32 => "framed_compacting_drawers_2".clone(),
+        101u32 => "framed_compacting_drawers_3".clone(),
+        102u32 => "framed_compacting_half_drawers_2".clone(),
+        103u32 => "framed_compacting_half_drawers_3".clone(),
+        104u32 => "framed_trim".clone(),
+        105u32 => "framed_controller".clone(),
+        106u32 => "framed_controller_io".clone(),
+        _ => "oak_full_drawers_1".clone(),
+    }
+}
+
+/// Returns the static `BlockSpec` for block index `0..107`.
+@budget(max_heap_allocs: 0)
+pub fn block_spec(idx: u32) -> BlockSpec {
+    if idx < BLK_WOOD_TRIM_BASE {
+        let w: u8 = (idx / 6u32).to_u8()
+        let sub: u32 = idx % 6u32
+        return BlockSpec {
+            idx: idx,
+            kind: .StandardDrawer,
+            wood: w,
+            slots: ids_drawer_slots(sub),
+            half: sub >= 3u32,
+            framed: false,
+            stone: false,
+            key_btn: .None,
+        }
+    }
+    if idx < BLK_COMP_2 {
+        let w: u8 = (idx - BLK_WOOD_TRIM_BASE).to_u8()
+        return BlockSpec {
+            idx: idx,
+            kind: .Trim,
+            wood: w,
+            slots: 0u8,
+            half: false,
+            framed: false,
+            stone: false,
+            key_btn: .None,
+        }
+    }
+    if idx >= BLK_FRAMED_DRAWER_BASE && idx < BLK_FRAMED_COMP_2 {
+        let sub: u32 = idx - BLK_FRAMED_DRAWER_BASE
+        return BlockSpec {
+            idx: idx,
+            kind: .StandardDrawer,
+            wood: WOOD_FRAMED,
+            slots: ids_drawer_slots(sub),
+            half: sub >= 3u32,
+            framed: true,
+            stone: false,
+            key_btn: .None,
+        }
+    }
+    match idx {
+        84u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_NONE, slots: 2u8, half: false, framed: false, stone: true, key_btn: .None },
+        85u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_NONE, slots: 3u8, half: false, framed: false, stone: true, key_btn: .None },
+        86u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_NONE, slots: 2u8, half: true, framed: false, stone: true, key_btn: .None },
+        87u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_NONE, slots: 3u8, half: true, framed: false, stone: true, key_btn: .None },
+        88u32 => BlockSpec { idx: idx, kind: .Controller, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: true, key_btn: .None },
+        89u32 => BlockSpec { idx: idx, kind: .ControllerIo, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: true, key_btn: .None },
+        90u32 => BlockSpec { idx: idx, kind: .FramingTable, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: false, key_btn: .None },
+        91u32 => BlockSpec { idx: idx, kind: .KeyButton, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: true, key_btn: .Drawer },
+        92u32 => BlockSpec { idx: idx, kind: .KeyButton, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: true, key_btn: .Quantify },
+        93u32 => BlockSpec { idx: idx, kind: .KeyButton, wood: WOOD_NONE, slots: 0u8, half: false, framed: false, stone: true, key_btn: .Concealment },
+        100u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_FRAMED, slots: 2u8, half: false, framed: true, stone: true, key_btn: .None },
+        101u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_FRAMED, slots: 3u8, half: false, framed: true, stone: true, key_btn: .None },
+        102u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_FRAMED, slots: 2u8, half: true, framed: true, stone: true, key_btn: .None },
+        103u32 => BlockSpec { idx: idx, kind: .CompactingDrawer, wood: WOOD_FRAMED, slots: 3u8, half: true, framed: true, stone: true, key_btn: .None },
+        104u32 => BlockSpec { idx: idx, kind: .Trim, wood: WOOD_FRAMED, slots: 0u8, half: false, framed: true, stone: false, key_btn: .None },
+        105u32 => BlockSpec { idx: idx, kind: .Controller, wood: WOOD_FRAMED, slots: 0u8, half: false, framed: true, stone: true, key_btn: .None },
+        106u32 => BlockSpec { idx: idx, kind: .ControllerIo, wood: WOOD_FRAMED, slots: 0u8, half: false, framed: true, stone: true, key_btn: .None },
+        _ => BlockSpec { idx: 0u32, kind: .StandardDrawer, wood: 0u8, slots: 1u8, half: false, framed: false, stone: false, key_btn: .None },
+    }
+}
+
+/// Returns `true` when `spec` is a standard or compacting drawer block.
+@budget(max_heap_allocs: 0)
+pub fn block_is_drawer(spec: BlockSpec) -> bool {
+    spec.kind == .StandardDrawer || spec.kind == .CompactingDrawer
+}
+
+/// Returns `true` when `spec` participates in controller BFS (`INetworked`).
+@budget(max_heap_allocs: 0)
+pub fn block_is_networked(spec: BlockSpec) -> bool {
+    match spec.kind {
+        .StandardDrawer => true,
+        .CompactingDrawer => true,
+        .Trim => true,
+        .Controller => true,
+        .ControllerIo => true,
+        .FramingTable => false,
+        .KeyButton => false,
+    }
+}
+
+/// Returns the block index for a wooden standard drawer `(wood, slots, half)`.
+@budget(max_heap_allocs: 0)
+pub fn wood_drawer_block_idx(wood: u8, slots: u8, half: bool) -> Option<u32> {
+    if wood.to_u32() >= WOOD_COUNT {
+        return .None
+    }
+    let s: u32 = match slots {
+        1u8 => 0u32,
+        2u8 => 1u32,
+        4u8 => 2u32,
+        _ => return .None,
+    }
+    let sub: u32 = if half { s + 3u32 } else { s }
+    .Some(BLK_WOOD_DRAWER_BASE + wood.to_u32() * 6u32 + sub)
+}
+
+/// Maps any `IFramedSourceBlock` (drawer, compacting drawer, trim, controller,
+/// controller IO) to its corresponding `framed_*` block index.
+@budget(max_heap_allocs: 0)
+pub fn framed_target_block_idx(src_idx: u32) -> Option<u32> {
+    if src_idx >= SD_BLOCK_COUNT {
+        return .None
+    }
+    let sp: BlockSpec = block_spec(src_idx)
+    if sp.framed {
+        return .Some(src_idx)
+    }
+    match sp.kind {
+        .StandardDrawer => {
+            let s: u32 = match sp.slots {
+                1u8 => 0u32,
+                2u8 => 1u32,
+                4u8 => 2u32,
+                _ => return .None,
+            }
+            let sub: u32 = if sp.half { s + 3u32 } else { s }
+            .Some(BLK_FRAMED_DRAWER_BASE + sub)
+        }
+        .CompactingDrawer => {
+            if sp.slots == 2u8 {
+                .Some(if sp.half { BLK_FRAMED_COMP_HALF_2 } else { BLK_FRAMED_COMP_2 })
+            } else {
+                .Some(if sp.half { BLK_FRAMED_COMP_HALF_3 } else { BLK_FRAMED_COMP_3 })
+            }
+        }
+        .Trim => .Some(BLK_FRAMED_TRIM),
+        .Controller => .Some(BLK_FRAMED_CONTROLLER),
+        .ControllerIo => .Some(BLK_FRAMED_CONTROLLER_IO),
+        _ => .None,
+    }
+}
+
+/// Returns a concise English GUI title for block index `0..107`.
+pub fn block_gui_title(idx: u32) -> str {
+    let sp: BlockSpec = block_spec(idx)
+    match sp.kind {
+        .StandardDrawer => {
+            let s: str = wood_display_name(sp.wood).clone()
+            if sp.half {
+                s.push(" Half Drawers ")
+            } else {
+                s.push(" Drawers ")
+            }
+            match sp.slots {
+                1u8 => s.push("1x1"),
+                2u8 => s.push("1x2"),
+                _ => s.push("2x2"),
+            }
+            s
+        }
+        .CompactingDrawer => {
+            let s: str = if sp.framed { "Framed Compacting ".clone() } else { "Compacting ".clone() }
+            if sp.half {
+                s.push("Half ")
+            }
+            if sp.slots == 2u8 {
+                s.push("Drawers (2)")
+            } else {
+                s.push("Drawers (3)")
+            }
+            s
+        }
+        .FramingTable => "Framing Table".clone(),
+        .Controller => "Drawer Controller".clone(),
+        .ControllerIo => "Controller IO".clone(),
+        _ => "Storage Drawers".clone(),
+    }
+}
+
+/// Returns the registry path (without `storagedrawers:`) for standalone item index `0..59`.
+pub fn standalone_item_path(idx: u32) -> str {
+    match idx {
+        0u32 => "obsidian_storage_upgrade",
+        1u32 => "copper_storage_upgrade",
+        2u32 => "iron_storage_upgrade",
+        3u32 => "gold_storage_upgrade",
+        4u32 => "emerald_storage_upgrade",
+        5u32 => "diamond_storage_upgrade",
+        6u32 => "netherite_storage_upgrade",
+        7u32 => "one_stack_upgrade",
+        8u32 => "void_upgrade",
+        9u32 => "creative_storage_upgrade",
+        10u32 => "creative_vending_upgrade",
+        11u32 => "conversion_upgrade",
+        12u32 => "redstone_upgrade",
+        13u32 => "min_redstone_upgrade",
+        14u32 => "max_redstone_upgrade",
+        15u32 => "illumination_upgrade",
+        16u32 => "fill_level_upgrade",
+        17u32 => "balance_fill_upgrade",
+        18u32 => "portability_upgrade",
+        19u32 => "hopper_upgrade",
+        20u32 => "magnet_upgrade",
+        21u32 => "magnet_upgrade_2",
+        22u32 => "magnet_upgrade_3",
+        23u32 => "remote_upgrade",
+        24u32 => "remote_upgrade_bound",
+        25u32 => "remote_group_upgrade",
+        26u32 => "remote_group_upgrade_bound",
+        27u32 => "upgrade_template",
+        28u32 => "detached_drawer",
+        29u32 => "detached_drawer_full",
+        30u32 => "drawer_key",
+        31u32 => "quantify_key",
+        32u32 => "shroud_key",
+        33u32 => "personal_key",
+        34u32 => "personal_key_cofh",
+        35u32 => "personal_key_ftb",
+        36u32 => "personal_key_unlock",
+        37u32 => "suspend_key",
+        38u32 => "priority_key",
+        39u32 => "priority_key_p1",
+        40u32 => "priority_key_p2",
+        41u32 => "priority_key_n1",
+        42u32 => "priority_key_n2",
+        43u32 => "drawer_puller",
+        44u32 => "keyring",
+        45u32 => "keyring_drawer",
+        46u32 => "keyring_quantify",
+        47u32 => "keyring_shroud",
+        48u32 => "keyring_personal",
+        49u32 => "keyring_personal_cofh",
+        50u32 => "keyring_personal_ftb",
+        51u32 => "keyring_personal_unlock",
+        52u32 => "keyring_suspend",
+        53u32 => "keyring_priority",
+        54u32 => "keyring_priority_p1",
+        55u32 => "keyring_priority_p2",
+        56u32 => "keyring_priority_n1",
+        57u32 => "keyring_priority_n2",
+        58u32 => "keyring_puller",
+        _ => "upgrade_template",
+    }
+}
+
+/// Standalone item index for `remote_upgrade`.
+pub const ITM_REMOTE: u32 = 23u32
+/// Standalone item index for `remote_upgrade_bound`.
+pub const ITM_REMOTE_BOUND: u32 = 24u32
+/// Standalone item index for `remote_group_upgrade`.
+pub const ITM_REMOTE_GROUP: u32 = 25u32
+/// Standalone item index for `remote_group_upgrade_bound`.
+pub const ITM_REMOTE_GROUP_BOUND: u32 = 26u32
+/// Standalone item index for `detached_drawer`.
+pub const ITM_DETACHED_EMPTY: u32 = 28u32
+/// Standalone item index for `detached_drawer_full`.
+pub const ITM_DETACHED_FULL: u32 = 29u32
+/// Standalone item index for empty `keyring`.
+pub const ITM_KEYRING_EMPTY: u32 = 44u32
+
+priv fn ids_upg_spec(idx: u32, u: UpgradeKind, hidden: bool) -> StandaloneSpec {
+    StandaloneSpec { idx: idx, kind: .Upgrade, upgrade: u, key: .None, max_stack: 64u16, hidden: hidden }
+}
+
+priv fn ids_key_spec(idx: u32, k: KeyKind, hidden: bool) -> StandaloneSpec {
+    StandaloneSpec { idx: idx, kind: .Key, upgrade: .None, key: k, max_stack: 64u16, hidden: hidden }
+}
+
+priv fn ids_ring_spec(idx: u32, k: KeyKind, hidden: bool) -> StandaloneSpec {
+    StandaloneSpec { idx: idx, kind: .Keyring, upgrade: .None, key: k, max_stack: 1u16, hidden: hidden }
+}
+
+/// Returns the static `StandaloneSpec` for standalone item index `0..59`.
+@budget(max_heap_allocs: 0)
+pub fn standalone_item_spec(idx: u32) -> StandaloneSpec {
+    match idx {
+        0u32 => ids_upg_spec(idx, .StorageObsidian, false),
+        1u32 => ids_upg_spec(idx, .StorageCopper, false),
+        2u32 => ids_upg_spec(idx, .StorageIron, false),
+        3u32 => ids_upg_spec(idx, .StorageGold, false),
+        4u32 => ids_upg_spec(idx, .StorageEmerald, false),
+        5u32 => ids_upg_spec(idx, .StorageDiamond, false),
+        6u32 => ids_upg_spec(idx, .StorageNetherite, false),
+        7u32 => ids_upg_spec(idx, .OneStack, false),
+        8u32 => ids_upg_spec(idx, .Void, false),
+        9u32 => ids_upg_spec(idx, .CreativeStorage, false),
+        10u32 => ids_upg_spec(idx, .CreativeVending, false),
+        11u32 => ids_upg_spec(idx, .Conversion, false),
+        12u32 => ids_upg_spec(idx, .RedstoneCombined, false),
+        13u32 => ids_upg_spec(idx, .RedstoneMin, false),
+        14u32 => ids_upg_spec(idx, .RedstoneMax, false),
+        15u32 => ids_upg_spec(idx, .Illumination, false),
+        16u32 => ids_upg_spec(idx, .FillLevel, false),
+        17u32 => ids_upg_spec(idx, .BalanceFill, false),
+        18u32 => ids_upg_spec(idx, .Portability, false),
+        19u32 => ids_upg_spec(idx, .Hopper, false),
+        20u32 => ids_upg_spec(idx, .Magnet1, false),
+        21u32 => ids_upg_spec(idx, .Magnet2, false),
+        22u32 => ids_upg_spec(idx, .Magnet3, false),
+        23u32 => ids_upg_spec(idx, .Remote, false),
+        24u32 => ids_upg_spec(idx, .RemoteBound, true),
+        25u32 => ids_upg_spec(idx, .RemoteGroup, false),
+        26u32 => ids_upg_spec(idx, .RemoteGroupBound, true),
+        27u32 => StandaloneSpec { idx: idx, kind: .UpgradeTemplate, upgrade: .None, key: .None, max_stack: 64u16, hidden: false },
+        28u32 => StandaloneSpec { idx: idx, kind: .DetachedEmpty, upgrade: .None, key: .None, max_stack: 64u16, hidden: false },
+        29u32 => StandaloneSpec { idx: idx, kind: .DetachedFull, upgrade: .None, key: .None, max_stack: 1u16, hidden: true },
+        30u32 => ids_key_spec(idx, .Drawer, false),
+        31u32 => ids_key_spec(idx, .Quantify, false),
+        32u32 => ids_key_spec(idx, .Shroud, false),
+        33u32 => ids_key_spec(idx, .Personal, false),
+        34u32 => ids_key_spec(idx, .PersonalCofh, false),
+        35u32 => ids_key_spec(idx, .PersonalFtb, false),
+        36u32 => ids_key_spec(idx, .PersonalUnlock, false),
+        37u32 => ids_key_spec(idx, .Suspend, false),
+        38u32 => ids_key_spec(idx, .Priority0, false),
+        39u32 => ids_key_spec(idx, .PriorityP1, true),
+        40u32 => ids_key_spec(idx, .PriorityP2, true),
+        41u32 => ids_key_spec(idx, .PriorityN1, true),
+        42u32 => ids_key_spec(idx, .PriorityN2, true),
+        43u32 => ids_key_spec(idx, .Puller, false),
+        44u32 => ids_ring_spec(idx, .None, false),
+        45u32 => ids_ring_spec(idx, .Drawer, true),
+        46u32 => ids_ring_spec(idx, .Quantify, true),
+        47u32 => ids_ring_spec(idx, .Shroud, true),
+        48u32 => ids_ring_spec(idx, .Personal, true),
+        49u32 => ids_ring_spec(idx, .PersonalCofh, true),
+        50u32 => ids_ring_spec(idx, .PersonalFtb, true),
+        51u32 => ids_ring_spec(idx, .PersonalUnlock, true),
+        52u32 => ids_ring_spec(idx, .Suspend, true),
+        53u32 => ids_ring_spec(idx, .Priority0, true),
+        54u32 => ids_ring_spec(idx, .PriorityP1, true),
+        55u32 => ids_ring_spec(idx, .PriorityP2, true),
+        56u32 => ids_ring_spec(idx, .PriorityN1, true),
+        57u32 => ids_ring_spec(idx, .PriorityN2, true),
+        58u32 => ids_ring_spec(idx, .Puller, true),
+        _ => StandaloneSpec { idx: 27u32, kind: .UpgradeTemplate, upgrade: .None, key: .None, max_stack: 64u16, hidden: false },
+    }
+}
+
+/// Returns the standalone item index (`30..=43`) for a non-`None` `KeyKind`.
+@budget(max_heap_allocs: 0)
+pub fn key_item_idx(k: KeyKind) -> Option<u32> {
+    match k {
+        .None => .None,
+        .Drawer => .Some(30u32),
+        .Quantify => .Some(31u32),
+        .Shroud => .Some(32u32),
+        .Personal => .Some(33u32),
+        .PersonalCofh => .Some(34u32),
+        .PersonalFtb => .Some(35u32),
+        .PersonalUnlock => .Some(36u32),
+        .Suspend => .Some(37u32),
+        .Priority0 => .Some(38u32),
+        .PriorityP1 => .Some(39u32),
+        .PriorityP2 => .Some(40u32),
+        .PriorityN1 => .Some(41u32),
+        .PriorityN2 => .Some(42u32),
+        .Puller => .Some(43u32),
+    }
+}
+
+/// Returns the standalone keyring item index (`44..=58`) displaying `k`.
+@budget(max_heap_allocs: 0)
+pub fn keyring_item_idx_for_key(k: KeyKind) -> u32 {
+    match key_item_idx(k) {
+        .Some(ki) => ki + 15u32,
+        .None => ITM_KEYRING_EMPTY,
+    }
+}
+
+/// Returns the standalone item index (`0..=26`) for a non-`None` `UpgradeKind`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_item_idx(u: UpgradeKind) -> Option<u32> {
+    match u {
+        .None => .None,
+        .StorageObsidian => .Some(0u32),
+        .StorageCopper => .Some(1u32),
+        .StorageIron => .Some(2u32),
+        .StorageGold => .Some(3u32),
+        .StorageEmerald => .Some(4u32),
+        .StorageDiamond => .Some(5u32),
+        .StorageNetherite => .Some(6u32),
+        .OneStack => .Some(7u32),
+        .Void => .Some(8u32),
+        .CreativeStorage => .Some(9u32),
+        .CreativeVending => .Some(10u32),
+        .Conversion => .Some(11u32),
+        .RedstoneCombined => .Some(12u32),
+        .RedstoneMin => .Some(13u32),
+        .RedstoneMax => .Some(14u32),
+        .Illumination => .Some(15u32),
+        .FillLevel => .Some(16u32),
+        .BalanceFill => .Some(17u32),
+        .Portability => .Some(18u32),
+        .Hopper => .Some(19u32),
+        .Magnet1 => .Some(20u32),
+        .Magnet2 => .Some(21u32),
+        .Magnet3 => .Some(22u32),
+        .Remote => .Some(23u32),
+        .RemoteBound => .Some(24u32),
+        .RemoteGroup => .Some(25u32),
+        .RemoteGroupBound => .Some(26u32),
+    }
+}
+
+/// Converts `UpgradeKind` to a compact byte tag for persistence.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_to_u8(u: UpgradeKind) -> u8 {
+    match upgrade_item_idx(u) {
+        .Some(i) => (i + 1u32).to_u8(),
+        .None => 0u8,
+    }
+}
+
+/// Decodes a compact byte tag produced by `upgrade_to_u8`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_from_u8(v: u8) -> Option<UpgradeKind> {
+    if v == 0u8 {
+        return .Some(.None)
+    }
+    let idx: u32 = (v - 1u8).to_u32()
+    if idx > 26u32 {
+        return .None
+    }
+    .Some(standalone_item_spec(idx).upgrade)
+}
+
+/// Converts `KeyKind` to a compact byte tag for persistence.
+@budget(max_heap_allocs: 0)
+pub fn key_to_u8(k: KeyKind) -> u8 {
+    match key_item_idx(k) {
+        .Some(i) => (i - 29u32).to_u8(),
+        .None => 0u8,
+    }
+}
+
+/// Decodes a compact byte tag produced by `key_to_u8`.
+@budget(max_heap_allocs: 0)
+pub fn key_from_u8(v: u8) -> Option<KeyKind> {
+    if v == 0u8 {
+        return .Some(.None)
+    }
+    if v > 14u8 {
+        return .None
+    }
+    .Some(standalone_item_spec(29u32 + v.to_u32()).key)
+}
+
+/// Returns the storage upgrade tier level (`1..=7`), or `0` for non-storage upgrades.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_storage_level(u: UpgradeKind) -> u8 {
+    match u {
+        .StorageObsidian => 1u8,
+        .StorageCopper => 2u8,
+        .StorageIron => 3u8,
+        .StorageGold => 4u8,
+        .StorageEmerald => 5u8,
+        .StorageDiamond => 6u8,
+        .StorageNetherite => 7u8,
+        _ => 0u8,
+    }
+}
+
+/// Returns the magnet upgrade tier (`1..=3`), or `0` for non-magnet upgrades.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_magnet_level(u: UpgradeKind) -> u8 {
+    match u {
+        .Magnet1 => 1u8,
+        .Magnet2 => 2u8,
+        .Magnet3 => 3u8,
+        _ => 0u8,
+    }
+}
+
+/// Returns `true` when `u` is any of the 4 remote upgrade variants.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_remote(u: UpgradeKind) -> bool {
+    u == .Remote || u == .RemoteBound || u == .RemoteGroup || u == .RemoteGroupBound
+}
+
+/// Returns `true` when `u` is a bound remote upgrade variant.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_remote_bound(u: UpgradeKind) -> bool {
+    u == .RemoteBound || u == .RemoteGroupBound
+}
+
+/// Returns `true` when `u` is a group remote upgrade variant.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_remote_group(u: UpgradeKind) -> bool {
+    u == .RemoteGroup || u == .RemoteGroupBound
+}
+
+/// Returns `true` when multiple copies of `u` may be installed in one drawer.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_allows_multiple(u: UpgradeKind) -> bool {
+    upgrade_storage_level(u) > 0u8 || upgrade_magnet_level(u) > 0u8
+}
+
+/// Returns the mutual-exclusion upgrade group ID matching upstream `ItemUpgrade.getUpgradeGroup()`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_group_id(u: UpgradeKind) -> u8 {
+    if upgrade_storage_level(u) > 0u8 { return 1u8 }
+    if upgrade_magnet_level(u) > 0u8 { return 2u8 }
+    if upgrade_is_remote(u) { return 3u8 }
+    match u {
+        .CreativeStorage => 4u8,
+        .CreativeVending => 4u8,
+        .RedstoneCombined => 5u8,
+        .RedstoneMin => 5u8,
+        .RedstoneMax => 5u8,
+        .OneStack => 6u8,
+        .Void => 7u8,
+        .Conversion => 8u8,
+        .Illumination => 9u8,
+        .FillLevel => 10u8,
+        .BalanceFill => 11u8,
+        .Portability => 12u8,
+        .Hopper => 13u8,
+        _ => 0u8,
+    }
+}
+
+/// Returns the next priority level in upstream's cycle `0 -> 1 -> 2 -> -1 -> -2 -> 0`.
+@budget(max_heap_allocs: 0)
+pub fn next_priority_level(cur: i8) -> i8 {
+    match cur {
+        0i8 => 1i8,
+        1i8 => 2i8,
+        2i8 => -1i8,
+        -1i8 => -2i8,
+        _ => 0i8,
+    }
+}
+
+/// Returns the next `KeyKind` when crouch-using a priority key in air.
+@budget(max_heap_allocs: 0)
+pub fn next_priority_key(k: KeyKind) -> Option<KeyKind> {
+    match k {
+        .Priority0 => .Some(.PriorityP1),
+        .PriorityP1 => .Some(.PriorityP2),
+        .PriorityP2 => .Some(.PriorityN1),
+        .PriorityN1 => .Some(.PriorityN2),
+        .PriorityN2 => .Some(.Priority0),
+        _ => .None,
+    }
+}
+
+/// Returns the priority level for a priority key, or `.None` for other keys.
+@budget(max_heap_allocs: 0)
+pub fn priority_key_level(k: KeyKind) -> Option<i8> {
+    match k {
+        .Priority0 => .Some(0i8),
+        .PriorityP1 => .Some(1i8),
+        .PriorityP2 => .Some(2i8),
+        .PriorityN1 => .Some(-1i8),
+        .PriorityN2 => .Some(-2i8),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `k` is any of the 4 personal key variants.
+@budget(max_heap_allocs: 0)
+pub fn key_is_personal(k: KeyKind) -> bool {
+    k == .Personal || k == .PersonalCofh || k == .PersonalFtb || k == .PersonalUnlock
+}
+
+/// Builds the full `IdCatalog` once at startup.
+pub fn IdCatalog.new() -> IdCatalog {
+    let bh: Vec<u64> = Vec.with_capacity<u64>(SD_BLOCK_COUNT.to_u64())
+    let ih: Vec<u64> = Vec.with_capacity<u64>(SD_STANDALONE_ITEM_COUNT.to_u64())
+    let bmap: Map<u64, u32> = Map.new<u64, u32>()
+    let imap: Map<u64, u32> = Map.new<u64, u32>()
+    let f28: Map<u32, u64> = Map.new<u32, u64>()
+
+    let i: u32 = 0u32
+    while i < SD_BLOCK_COUNT {
+        let p: str = block_path(i)
+        let h: u64 = content.canonical_item_hash(SD_NS, p)
+        bh.push(h)
+        bmap.insert(h, i)
+        f28.insert(content.canonical_fold_id28(h), h)
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < SD_STANDALONE_ITEM_COUNT {
+        let p: str = standalone_item_path(j)
+        let h: u64 = content.canonical_item_hash(SD_NS, p)
+        ih.push(h)
+        imap.insert(h, j)
+        f28.insert(content.canonical_fold_id28(h), h)
+        j += 1u32
+    }
+    IdCatalog {
+        block_hashes: move bh,
+        item_hashes: move ih,
+        block_by_hash: move bmap,
+        item_by_hash: move imap,
+        mod_hash_by_id28: move f28,
+    }
+}
+
+/// Returns the block `xxh64` for `idx` (`0..107`), or `0` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.block_hash(cat: IdCatalog, idx: u32) -> u64 {
+    if idx.to_u64() >= cat.block_hashes.len() { return 0u64 }
+    cat.block_hashes[idx.to_u64()]
+}
+
+/// Returns the standalone item `xxh64` for `idx` (`0..59`), or `0` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.item_hash(cat: IdCatalog, idx: u32) -> u64 {
+    if idx.to_u64() >= cat.item_hashes.len() { return 0u64 }
+    cat.item_hashes[idx.to_u64()]
+}
+
+/// Looks up a Storage Drawers block index by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_block(cat: IdCatalog, hash: u64) -> Option<u32> {
+    if hash == 0u64 { return .None }
+    cat.block_by_hash.lookup(hash)
+}
+
+/// Looks up a Storage Drawers standalone item index by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_item(cat: IdCatalog, hash: u64) -> Option<u32> {
+    if hash == 0u64 { return .None }
+    cat.item_by_hash.lookup(hash)
+}
+
+/// Returns the `UpgradeKind` for `hash`, or `.None` if not an upgrade item.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.upgrade_of(cat: IdCatalog, hash: u64) -> UpgradeKind {
+    match cat.find_item(hash) {
+        .Some(i) => standalone_item_spec(i).upgrade,
+        .None => .None,
+    }
+}
+
+/// Returns the effective `KeyKind` for a key or active keyring item `hash`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.effective_key_of(cat: IdCatalog, hash: u64) -> KeyKind {
+    match cat.find_item(hash) {
+        .Some(i) => {
+            let sp: StandaloneSpec = standalone_item_spec(i)
+            if sp.kind == .Key || sp.kind == .Keyring { sp.key } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns the full `storagedrawers:<path>` string for a known mod block or item hash.
+pub fn IdCatalog.mod_id_str(cat: IdCatalog, hash: u64) -> Option<str> {
+    if cat.find_block(hash) is .Some(bi) {
+        let s: str = "storagedrawers:".clone()
+        s.push(block_path(bi))
+        return .Some(s)
+    }
+    if cat.find_item(hash) is .Some(ii) {
+        let s: str = "storagedrawers:".clone()
+        s.push(standalone_item_path(ii))
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn ids_fmt_one_dec(count: i64, unit: i64, suffix: str) -> str {
+    // Round half-up to nearest tenth, matching upstream `String.format("%.1fX", ...)`.
+    let scaled: i64 = (count * 10i64 + unit / 2i64) / unit
+    let whole: i64 = scaled / 10i64
+    let frac: i64 = scaled % 10i64
+    let s: str = "".clone()
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    std.text.push_i64(mut s, frac)
+    s.push(suffix)
+    s
+}
+
+priv fn ids_fmt_zero_dec(count: i64, unit: i64, suffix: str) -> str {
+    let whole: i64 = (count + unit / 2i64) / unit
+    let s: str = "".clone()
+    std.text.push_i64(mut s, whole)
+    s.push(suffix)
+    s
+}
+
+/// Formats an item count using upstream `CountFormatter.formatApprox` (`K`, `M`, `G`).
+pub fn format_count_approx(count: i64) -> str {
+    if count <= 0i64 {
+        return "0".clone()
+    }
+    if count >= 1_000_000_000i64 {
+        return ids_fmt_one_dec(count, 1_000_000_000i64, "G")
+    }
+    if count >= 100_000_000i64 {
+        return ids_fmt_zero_dec(count, 1_000_000i64, "M")
+    }
+    if count >= 1_000_000i64 {
+        return ids_fmt_one_dec(count, 1_000_000i64, "M")
+    }
+    if count >= 100_000i64 {
+        return ids_fmt_zero_dec(count, 1_000i64, "K")
+    }
+    if count >= 10_000i64 {
+        return ids_fmt_one_dec(count, 1_000i64, "K")
+    }
+    let s: str = "".clone()
+    std.text.push_i64(mut s, count)
+    s
+}
+
+/// Formats an exact item count (`""` when `<= 0`, matching `CountFormatter.formatExact`).
+pub fn format_count_exact(count: i64) -> str {
+    if count <= 0i64 {
+        return "".clone()
+    }
+    let s: str = "".clone()
+    std.text.push_i64(mut s, count)
+    s
+}
+
+/// Formats an item count in upstream stack notation (e.g. `3x64+12`, `2x64`, `5`).
+pub fn format_stack_notation(count: i64, stack_size: u16) -> str {
+    if count <= 0i64 || stack_size == 0u16 {
+        return "".clone()
+    }
+    let ss: i64 = stack_size.to_i64()
+    let stacks: i64 = count / ss
+    let rem: i64 = count - stacks * ss
+    let s: str = "".clone()
+    if stacks > 0i64 && rem > 0i64 {
+        std.text.push_i64(mut s, stacks)
+        s.push("x")
+        std.text.push_i64(mut s, ss)
+        s.push("+")
+        std.text.push_i64(mut s, rem)
+    } else if stacks > 0i64 {
+        std.text.push_i64(mut s, stacks)
+        s.push("x")
+        std.text.push_i64(mut s, ss)
+    } else {
+        std.text.push_i64(mut s, rem)
+    }
+    s
+}

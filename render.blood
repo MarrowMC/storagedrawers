@@ -1,0 +1,538 @@
+namespace storagedrawers
+
+// In-world 3D drawer overlay renderer built strictly on `marrow.Gpu`,
+// `marrow.Assets`, `image.decode_png_rgba8`, and `mesh.Vertex32Builder`
+// (no dependency on internal `gpu` package; zero fake colored-square item icons!).
+//
+// Renders real upstream MIT indicator PNG overlays on every drawer front face
+// (and hopper top) across all 4 cardinal facings and full/half recessed depths:
+// - lock, claim, lock+claim, void, shroud, suspend, magnet, priority (+1/+2/-1/-2)
+// - fill-level indicator bar (off background + fill-ratio-clipped on bar)
+// - missing-slot dark recess (for pulled `detached_drawer` slots)
+// - hopper top overlay
+//
+// Also computes `DrawerFaceLabel` descriptors (`collect_face_labels`) for every
+// visible item icon and quantity text label (honoring `concealed`, `show_quantity`,
+// `labelRenderDistance`, `quantityRenderDistance`, `quantityFadeDistance`, and
+// `illumination_upgrade`), ready to submit once `GAP-2` lands.
+
+/// Matches `gpu.MESH_FLAG_CUTOUT` (`1 << 3`, pending re-export in `packages/sdk/batch3d.blood`).
+priv const RND_FLAG_CUTOUT: u32 = 1u32 << 3u32
+
+/// Number of overlay texture slots managed by `SdRenderCache`.
+pub const RND_TEX_COUNT: u64 = 16u64
+
+priv const RND_TEX_LOCK: u64 = 0u64
+priv const RND_TEX_CLAIM: u64 = 1u64
+priv const RND_TEX_LOCK_CLAIM: u64 = 2u64
+priv const RND_TEX_VOID: u64 = 3u64
+priv const RND_TEX_SHROUD: u64 = 4u64
+priv const RND_TEX_SUSPEND: u64 = 5u64
+priv const RND_TEX_MAGNET: u64 = 6u64
+priv const RND_TEX_PRI_P1: u64 = 7u64
+priv const RND_TEX_PRI_P2: u64 = 8u64
+priv const RND_TEX_PRI_N1: u64 = 9u64
+priv const RND_TEX_PRI_N2: u64 = 10u64
+priv const RND_TEX_IND_1_OFF: u64 = 11u64
+priv const RND_TEX_IND_1_ON: u64 = 12u64
+priv const RND_TEX_MISSING_1: u64 = 13u64
+priv const RND_TEX_HOPPER_TOP: u64 = 14u64
+priv const RND_TEX_IND_COMP_ON: u64 = 15u64
+
+priv const RND_MAX_PNG_BYTES: u64 = 262_144u64
+
+/// Computed world-space descriptor for one drawer slot's item icon & count label
+/// (consumed by `GAP-2` once `Gpu.item_icon_uv` / `world_text_draw` lands).
+@derive(Copy, Eq)
+pub struct DrawerFaceLabel {
+    /// World-space center of the item icon quad.
+    pub icon_pos: [f64; 3]
+    /// World-space anchor of the centered count text.
+    pub text_pos: [f64; 3]
+    /// Unit quaternion rotating `+Z` to the drawer's outward front face.
+    pub quat: [f32; 4]
+    /// Icon width and height in blocks.
+    pub icon_size: f32
+    /// Canonical item `xxh64`.
+    pub item_hash: u64
+    /// Interned `meta_id`.
+    pub meta_id: u32
+    /// Stored item count (`SD_I32_MAX` when vending).
+    pub count: i64
+    /// True when quantity text should be drawn (within `quantityRenderDistance`).
+    pub draw_count: bool
+    /// Quantity text alpha in `[0.0, 1.0]`.
+    pub count_alpha: f32
+    /// Effective block light (`0..=15`, lifted by `illumination_upgrade`).
+    pub block_light: u8
+    /// Sky light (`0..=15`).
+    pub sky_light: u8
+}
+
+/// Reusable GPU mesh/texture cache for Storage Drawers 3D overlays.
+pub struct SdRenderCache {
+    /// One dedicated unit-quad mesh handle per overlay texture (so each mesh keeps
+    /// a single static `mesh_set_texture` binding across frames).
+    pub mesh_ids: [u32; 16]
+    /// Uploaded RGBA8 texture handles (`0` when absent/unloaded).
+    pub tex_ids: [u32; 16]
+    /// Bitmask of texture slots already attempted.
+    pub attempted_mask: u32
+    /// Scratch per-slot instance lists reused every frame (zero steady-state allocs).
+    pub batches: Vec<Vec<marrow.MeshInstance>>
+}
+
+/// Creates an empty `SdRenderCache`.
+pub fn SdRenderCache.new() -> SdRenderCache {
+    let bs: Vec<Vec<marrow.MeshInstance>> = Vec.with_capacity<Vec<marrow.MeshInstance>>(RND_TEX_COUNT)
+    let i: u64 = 0u64
+    while i < RND_TEX_COUNT {
+        bs.push(Vec.new<marrow.MeshInstance>())
+        i += 1u64
+    }
+    SdRenderCache {
+        mesh_ids: [0u32; 16],
+        tex_ids: [0u32; 16],
+        attempted_mask: 0u32,
+        batches: move bs,
+    }
+}
+
+/// Releases all uploaded GPU mesh and texture handles cleanly.
+pub fn SdRenderCache.destroy(mut rc: SdRenderCache) needs { marrow.Gpu } {
+    let i: u64 = 0u64
+    while i < RND_TEX_COUNT {
+        if rc.mesh_ids[i] != 0u32 {
+            let _ = marrow.Gpu.mesh_unregister(rc.mesh_ids[i])
+            rc.mesh_ids[i] = 0u32
+        }
+        if rc.tex_ids[i] != 0u32 {
+            let _ = marrow.Gpu.tex_destroy(rc.tex_ids[i])
+            rc.tex_ids[i] = 0u32
+        }
+        rc.batches[i].clear()
+        i += 1u64
+    }
+    rc.attempted_mask = 0u32
+}
+
+priv fn rnd_tex_path(slot: u64) -> str {
+    match slot {
+        0u64 => "assets/storagedrawers/textures/block/indicator/lock_icon.png",
+        1u64 => "assets/storagedrawers/textures/block/indicator/claim_icon.png",
+        2u64 => "assets/storagedrawers/textures/block/indicator/lock_claim_icon.png",
+        3u64 => "assets/storagedrawers/textures/block/indicator/void_icon.png",
+        4u64 => "assets/storagedrawers/textures/block/indicator/shroud_icon.png",
+        5u64 => "assets/storagedrawers/textures/block/indicator/suspend_icon.png",
+        6u64 => "assets/storagedrawers/textures/block/indicator/magnet_icon.png",
+        7u64 => "assets/storagedrawers/textures/block/indicator/priority_p1_icon.png",
+        8u64 => "assets/storagedrawers/textures/block/indicator/priority_p2_icon.png",
+        9u64 => "assets/storagedrawers/textures/block/indicator/priority_n1_icon.png",
+        10u64 => "assets/storagedrawers/textures/block/indicator/priority_n2_icon.png",
+        11u64 => "assets/storagedrawers/textures/block/indicator/indicator_1_off.png",
+        12u64 => "assets/storagedrawers/textures/block/indicator/indicator_1_on.png",
+        13u64 => "assets/storagedrawers/textures/block/indicator/missing_slots_1.png",
+        14u64 => "assets/storagedrawers/textures/block/indicator/hopper_top.png",
+        _ => "assets/storagedrawers/textures/block/indicator/indicator_comp_on.png",
+    }
+}
+
+priv fn rnd_load_png_tex(path: str) -> u32 needs { marrow.Assets, marrow.Gpu } {
+    let h: u64 = marrow.channel_hash(path)
+    if !marrow.Assets.asset_exists(h) {
+        return 0u32
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Assets.read_asset(h, mut probe)
+    if total <= 0i64 || total.to_u64() > RND_MAX_PNG_BYTES {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() {
+        buf.push(0u8)
+        k += 1u64
+    }
+    let got: i64 = marrow.Assets.read_asset(h, mut buf.view_of_mut())
+    if got != total {
+        return 0u32
+    }
+    let img_opt: Option<image.RgbaImage> = try {
+        .Some(image.decode_png_rgba8(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(img) = img_opt else { return 0u32 }
+    if img.width == 0u32 || img.height == 0u32
+        || img.width > marrow.GPU_TEX_MAX_DIM || img.height > marrow.GPU_TEX_MAX_DIM
+        || img.pixels.len() != img.width.to_u64() * img.height.to_u64() * 4u64
+    {
+        return 0u32
+    }
+    marrow.Gpu.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+}
+
+priv fn rnd_ensure_slot(mut rc: SdRenderCache, slot: u64) -> u32 needs { marrow.Assets, marrow.Gpu } {
+    if slot >= RND_TEX_COUNT { return 0u32 }
+    let bit: u32 = 1u32 << slot.to_u32()
+    if (rc.attempted_mask & bit) != 0u32 {
+        return rc.mesh_ids[slot]
+    }
+    rc.attempted_mask = rc.attempted_mask | bit
+    let path: str = rnd_tex_path(slot)
+    let tid: u32 = rnd_load_png_tex(path)
+    if tid == 0u32 {
+        return 0u32
+    }
+    let vb: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(4u64, 6u64)
+    let uv: mesh.SpriteUv = mesh.SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32 }
+    if slot == RND_TEX_HOPPER_TOP {
+        let _ = vb.emit_quad(
+            [-0.5f32, 0.0f32, -0.5f32],
+            [-0.5f32, 0.0f32, 0.5f32],
+            [0.5f32, 0.0f32, 0.5f32],
+            [0.5f32, 0.0f32, -0.5f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            uv, 0u8, 0u8,
+        )
+    } else {
+        let _ = vb.emit_quad(
+            [-0.5f32, 0.5f32, 0.0f32],
+            [-0.5f32, -0.5f32, 0.0f32],
+            [0.5f32, -0.5f32, 0.0f32],
+            [0.5f32, 0.5f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            uv, 0u8, 0u8,
+        )
+    }
+    let mhash: u64 = marrow.channel_hash("storagedrawers:overlay_quad_${slot}")
+    let flags: u32 = RND_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED.to_u32()
+    let mid: u32 = marrow.Gpu.mesh_upload_v32(mhash, vb.verts.view_of(), vb.indices.view_of(), flags)
+    if mid == 0u32 {
+        let _ = marrow.Gpu.tex_destroy(tid)
+        return 0u32
+    }
+    if !marrow.Gpu.mesh_set_texture(mid, tid) {
+        let _ = marrow.Gpu.mesh_unregister(mid)
+        let _ = marrow.Gpu.tex_destroy(tid)
+        return 0u32
+    }
+    rc.tex_ids[slot] = tid
+    rc.mesh_ids[slot] = mid
+    mid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnd_light_tint(block_light: u8, sky_light: u8) -> u32 {
+    let l: u8 = if block_light > sky_light { block_light } else { sky_light }
+    let lc: u8 = if l > 15u8 { 15u8 } else { l }
+    // Smooth Minecraft-like brightness floor (0.18 at 0 .. 1.0 at 15) in RGB.
+    let v: u32 = 46u32 + (lc.to_u32() * 209u32) / 15u32
+    marrow.pack_rgba_le((v << 24u32) | (v << 16u32) | (v << 8u32) | 0xFFu32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnd_is_front_visible(d: DrawerNode, cam: marrow.CameraPose) -> bool {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    let depth: f64 = if sp.half { 0.5f64 } else { 0.0f64 }
+    let fp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, 0.5f64, 0.5f64, depth)
+    let (nx, _ny, nz): (i32, i32, i32) = face_step(d.facing)
+    let dot: f64 = (cam.x - fp[0u64]) * nx.to_f64() + (cam.z - fp[2u64]) * nz.to_f64()
+    dot > -0.1f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnd_make_inst(
+    world_pos: [f64; 3],
+    cam: marrow.CameraPose,
+    quat: [f32; 4],
+    sx: f32,
+    sy: f32,
+    uv_rect: [u16; 4],
+    rgba_le: u32,
+    bl: u8,
+    sl: u8,
+) -> marrow.MeshInstance {
+    marrow.MeshInstance {
+        rel_pos_sx: [
+            (world_pos[0u64] - cam.x).to_f32(),
+            (world_pos[1u64] - cam.y).to_f32(),
+            (world_pos[2u64] - cam.z).to_f32(),
+            sx,
+        ],
+        quat: quat,
+        scale_yz: [sy, 1.0f32],
+        uv_rect: uv_rect,
+        rgba_le: rgba_le,
+        light_mat: [bl, sl, 0u8, 255u8],
+        meta: [0u16, 0u16, marrow.MESH_FLAG_UNSHADED, 0u16],
+    }
+}
+
+/// Computes `DrawerFaceLabel` descriptors for one drawer (used by unit tests now
+/// and by `GAP-2` item-icon + 3D-text submission once exposed by Marrow core).
+pub fn collect_face_labels(
+    d: DrawerNode,
+    cam: marrow.CameraPose,
+    raw_block_light: u8,
+    sky_light: u8,
+    cfg: SdConfig,
+    mut out: Vec<DrawerFaceLabel>,
+) {
+    if d.attrs.concealed || d.pos.dim != cam.dim {
+        return
+    }
+    if !rnd_is_front_visible(d, cam) {
+        return
+    }
+    let dx: f64 = (d.pos.x.to_f64() + 0.5f64) - cam.x
+    let dy: f64 = (d.pos.y.to_f64() + 0.5f64) - cam.y
+    let dz: f64 = (d.pos.z.to_f64() + 0.5f64) - cam.z
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if cfg.label_render_distance > 0.0f64 && dist_sq > cfg.label_render_distance * cfg.label_render_distance {
+        return
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    let min_bl: u8 = if d.upgrades.has_illumination { cfg.illumination_level } else { cfg.min_illumination_level }
+    let bl: u8 = if raw_block_light > min_bl { raw_block_light } else { min_bl }
+    let sp: BlockSpec = block_spec(d.block_idx)
+    // Recessed 1 px front face (full: 1/16 = 0.0625, half: 9/16 = 0.5625), offset slightly outward.
+    let base_depth: f64 = if sp.half { 0.5625f64 } else { 0.0625f64 }
+    let quat: [f32; 4] = facing_quat_from_south(d.facing)
+
+    let show_qty: bool = d.attrs.show_quantity
+        && (cfg.quantity_render_distance <= 0.0f64 || dist < cfg.quantity_render_distance)
+    let alpha: f32 = if !show_qty {
+        0.0f32
+    } else if cfg.quantity_fade_distance > 0.0f64 && dist > cfg.quantity_fade_distance {
+        let a: f64 = 1.0f64 - (dist - 4.0f64) / 6.0f64
+        if a < 0.05f64 { 0.05f32 } else if a > 1.0f64 { 1.0f32 } else { a.to_f32() }
+    } else {
+        1.0f32
+    }
+
+    let s: u8 = 0u8
+    while s < sp.slots {
+        let su: u64 = s.to_u64()
+        if d.slot_enabled(su) {
+            let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(su)
+            if ph != 0u64 {
+                let r: FaceRectPx = slot_icon_rect_px(sp.kind, sp.slots, s)
+                let (tu, tv): (f32, f32) = slot_count_anchor_px(sp.kind, sp.slots, s)
+                let ip: [f64; 3] = front_face_to_world(
+                    d.pos.x, d.pos.y, d.pos.z, d.facing,
+                    (r.cu / 16.0f32).to_f64(), (r.cv / 16.0f32).to_f64(), base_depth - 0.004f64,
+                )
+                let tp: [f64; 3] = front_face_to_world(
+                    d.pos.x, d.pos.y, d.pos.z, d.facing,
+                    (tu / 16.0f32).to_f64(), (tv / 16.0f32).to_f64(), base_depth - 0.010f64,
+                )
+                out.push(DrawerFaceLabel {
+                    icon_pos: ip,
+                    text_pos: tp,
+                    quat: quat,
+                    icon_size: r.w / 16.0f32,
+                    item_hash: ph,
+                    meta_id: pm,
+                    count: d.slot_stored_count(su),
+                    draw_count: show_qty,
+                    count_alpha: alpha,
+                    block_light: bl,
+                    sky_light: sky_light,
+                })
+            }
+        }
+        s += 1u8
+    }
+}
+
+/// Emits instanced 3D status/indicator/hopper/missing-slot overlays for all visible
+/// drawers in `w`. Does NOT emit fake colored-square item icons (blocked on `GAP-2`).
+pub fn render_drawer_overlays(
+    mut rc: SdRenderCache,
+    w: SdWorld,
+    cfg: SdConfig,
+) -> u32 needs { marrow.Gpu, marrow.Assets, marrow.WorldRead } {
+    if w.drawers.is_empty() {
+        return 0u32
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let bi: u64 = 0u64
+    while bi < RND_TEX_COUNT {
+        rc.batches[bi].clear()
+        bi += 1u64
+    }
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+    let max_d: f64 = if cfg.label_render_distance > 0.0f64 { cfg.label_render_distance * 2.0f64 } else { 64.0f64 }
+    let max_d2: f64 = max_d * max_d
+
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        let d: DrawerNode = w.drawers[di]
+        di += 1u64
+        if d.pos.dim != cam.dim { continue }
+        let dx: f64 = (d.pos.x.to_f64() + 0.5f64) - cam.x
+        let dy: f64 = (d.pos.y.to_f64() + 0.5f64) - cam.y
+        let dz: f64 = (d.pos.z.to_f64() + 0.5f64) - cam.z
+        if dx * dx + dy * dy + dz * dz > max_d2 { continue }
+
+        let sp: BlockSpec = block_spec(d.block_idx)
+        let front_nb: BlockCoord = d.pos.offset(d.facing)
+        let (rbl, rsl): (u8, u8) = marrow.WorldRead.light_at(front_nb.dim, front_nb.x, front_nb.y, front_nb.z)
+        let min_bl: u8 = if d.upgrades.has_illumination { cfg.illumination_level } else { cfg.min_illumination_level }
+        let bl: u8 = if rbl > min_bl { rbl } else { min_bl }
+        let tint: u32 = rnd_light_tint(bl, rsl)
+
+        if d.upgrades.has_hopper && !sp.half {
+            let hp: [f64; 3] = [d.pos.x.to_f64() + 0.5f64, d.pos.y.to_f64() + 1.003f64, d.pos.z.to_f64() + 0.5f64]
+            rc.batches[RND_TEX_HOPPER_TOP].push(rnd_make_inst(
+                hp, cam, [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.0f32, 1.0f32, full_uv, tint, bl, rsl,
+            ))
+        }
+
+        if !rnd_is_front_visible(d, cam) { continue }
+        let quat: [f32; 4] = facing_quat_from_south(d.facing)
+        let trim_depth: f64 = if sp.half { 0.5f64 - 0.003f64 } else { -0.003f64 }
+        let face_depth: f64 = if sp.half { 0.5625f64 - 0.002f64 } else { 0.0625f64 - 0.002f64 }
+
+        // Top-center lock / claim icon on the 1 px outer trim: exact upstream
+        // full_drawers_lock.json [7.5..8.5, 15..16] -> 1x1 px (0.0625) at (0.5, 15.5/16).
+        let px1: f32 = 0.0625f32
+        let trim_v: f64 = 15.5f64 / 16.0f64
+        if d.attrs.lock_populated || d.attrs.owner.valid {
+            let tslot: u64 = if d.attrs.lock_populated && d.attrs.owner.valid {
+                RND_TEX_LOCK_CLAIM
+            } else if d.attrs.lock_populated {
+                RND_TEX_LOCK
+            } else {
+                RND_TEX_CLAIM
+            }
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, 0.5f64, trim_v, trim_depth)
+            rc.batches[tslot].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+        }
+
+        // Top-right trim status icons matching upstream full_drawers_right_label_1..6.json
+        // (packed right-to-left along the 1 px top trim at 1x1 px each).
+        let icon_off: f64 = trim_depth - 0.0005f64
+        let r_idx: f64 = 0.0f64
+        if d.upgrades.has_void {
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, (15.5f64 - r_idx) / 16.0f64, trim_v, icon_off)
+            rc.batches[RND_TEX_VOID].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+            r_idx += 1.0f64
+        }
+        if d.attrs.concealed {
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, (15.5f64 - r_idx) / 16.0f64, trim_v, icon_off)
+            rc.batches[RND_TEX_SHROUD].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+            r_idx += 1.0f64
+        }
+        if d.attrs.suspended {
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, (15.5f64 - r_idx) / 16.0f64, trim_v, icon_off)
+            rc.batches[RND_TEX_SUSPEND].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+            r_idx += 1.0f64
+        }
+        if d.upgrades.has_magnet {
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, (15.5f64 - r_idx) / 16.0f64, trim_v, icon_off)
+            rc.batches[RND_TEX_MAGNET].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+            r_idx += 1.0f64
+        }
+        if d.attrs.priority != 0i8 {
+            let pslot: u64 = match d.attrs.priority {
+                1i8 => RND_TEX_PRI_P1,
+                2i8 => RND_TEX_PRI_P2,
+                -1i8 => RND_TEX_PRI_N1,
+                _ => RND_TEX_PRI_N2,
+            }
+            let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, (15.5f64 - r_idx) / 16.0f64, trim_v, icon_off)
+            rc.batches[pslot].push(rnd_make_inst(wp, cam, quat, px1, px1, full_uv, tint, bl, rsl))
+        }
+
+        // Missing-slot dark recess for pulled standard drawer slots.
+        if !d.is_compacting() {
+            let s: u8 = 0u8
+            while s < sp.slots {
+                if d.slots[s.to_u64()].missing {
+                    let (mu, mv, mw, mh): (f64, f64, f32, f32) = match sp.slots {
+                        1u8 => (0.5f64, 0.5f64, 14.0f32 / 16.0f32, 14.0f32 / 16.0f32),
+                        2u8 => if s == 0u8 { (0.5f64, 11.5f64 / 16.0f64, 14.0f32 / 16.0f32, 6.0f32 / 16.0f32) } else { (0.5f64, 4.5f64 / 16.0f64, 14.0f32 / 16.0f32, 6.0f32 / 16.0f32) },
+                        _ => {
+                            let r: FaceRectPx = slot_icon_rect_px(sp.kind, sp.slots, s)
+                            ((r.cu / 16.0f32).to_f64(), (r.cv / 16.0f32).to_f64(), 6.0f32 / 16.0f32, 6.0f32 / 16.0f32)
+                        }
+                    }
+                    let wp: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, mu, mv, face_depth)
+                    let muv: [u16; 4] = [4096u16, 4096u16, 61439u16, 61439u16]
+                    rc.batches[RND_TEX_MISSING_1].push(rnd_make_inst(wp, cam, quat, mw, mh, muv, tint, bl, rsl))
+                }
+                s += 1u8
+            }
+        }
+
+        // Fill-level indicator bar sampled from the exact [6..10, 14..15] (top-down UV)
+        // strip of upstream 64x64 indicator_1_off.png / indicator_1_on.png and placed
+        // at upstream geometry/full_drawers_ind_area_{1,2,4}.json (4x1 px per slot).
+        if d.upgrades.has_fill_level {
+            let iu0: u16 = 24576u16 // 6/16 * 65535
+            let iu1: u16 = 40959u16 // 10/16 * 65535
+            let iv0: u16 = 57343u16 // 14/16 * 65535 (y=2 from bottom)
+            let iv1: u16 = 61439u16 // 15/16 * 65535 (y=1 from bottom)
+            let bar_w: f64 = 4.0f64 / 16.0f64
+            let bar_h: f32 = 1.0f32 / 16.0f32
+            let s: u8 = 0u8
+            let max_ind: u8 = if d.is_compacting() { 1u8 } else { sp.slots }
+            while s < max_ind {
+                let su: u64 = s.to_u64()
+                if d.slot_enabled(su) {
+                    let (cu_px, cv_px): (f64, f64) = if d.is_compacting() {
+                        (8.0f64, 9.5f64)
+                    } else if sp.slots == 1u8 {
+                        (8.0f64, 1.5f64)
+                    } else if sp.slots == 2u8 {
+                        if s == 0u8 { (8.0f64, 9.5f64) } else { (8.0f64, 1.5f64) }
+                    } else {
+                        match s {
+                            0u8 => (4.0f64, 9.5f64),
+                            1u8 => (12.0f64, 9.5f64),
+                            2u8 => (4.0f64, 1.5f64),
+                            _ => (12.0f64, 1.5f64),
+                        }
+                    }
+                    let cu: f64 = cu_px / 16.0f64
+                    let bv: f64 = cv_px / 16.0f64
+                    let bg_p: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, cu, bv, face_depth)
+                    rc.batches[RND_TEX_IND_1_OFF].push(rnd_make_inst(
+                        bg_p, cam, quat, bar_w.to_f32(), bar_h, [iu0, iv0, iu1, iv1], tint, bl, rsl,
+                    ))
+                    let cap: i64 = d.slot_max_capacity(su, cfg)
+                    let cnt: i64 = d.slot_stored_count(su)
+                    if cap > 0i64 && cnt > 0i64 {
+                        let raw_f: f64 = if cnt >= cap { 1.0f64 } else { cnt.to_f64() / cap.to_f64() }
+                        // Keep at least 1/14th step visible whenever non-empty.
+                        let frac: f64 = if raw_f < 0.08f64 { 0.08f64 } else { raw_f }
+                        let fw: f64 = bar_w * frac
+                        let fu: f64 = (cu - bar_w * 0.5f64) + fw * 0.5f64
+                        let u_end: u16 = (iu0.to_f64() + (iu1 - iu0).to_f64() * frac).to_u16()
+                        let fg_p: [f64; 3] = front_face_to_world(d.pos.x, d.pos.y, d.pos.z, d.facing, fu, bv, face_depth - 0.0015f64)
+                        rc.batches[RND_TEX_IND_1_ON].push(rnd_make_inst(
+                            fg_p, cam, quat, fw.to_f32(), bar_h, [iu0, iv0, u_end, iv1], tint, bl, rsl,
+                        ))
+                    }
+                }
+                s += 1u8
+            }
+        }
+    }
+
+    let drawn: u32 = 0u32
+    let si: u64 = 0u64
+    while si < RND_TEX_COUNT {
+        if !rc.batches[si].is_empty() {
+            let mid: u32 = rnd_ensure_slot(mut rc, si)
+            if mid != 0u32 {
+                marrow.Gpu.mesh_draw_instanced(mid, rc.batches[si].view_of())
+                drawn += rc.batches[si].len().to_u32()
+            }
+        }
+        si += 1u64
+    }
+    drawn
+}
