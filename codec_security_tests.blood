@@ -523,3 +523,308 @@ test "sd_simhost_security_break_veto_controller_keybutton_and_heavy" {
         on_shutdown()
     }
 }
+
+priv fn cst_count_dropped(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item_hash: u64, meta_id: u32) -> i64 {
+    let want_key: u64 = sd_make_drop_stack(item_hash, meta_id, 1i64).key.bits
+    std.sync.Shared.with_mutex<marrow.SimState, i64>(sim) { s =>
+        let tot: i64 = 0i64
+        let i: u64 = 0u64
+        while i < s.dropped_items.len() {
+            if s.dropped_items[i].stack.key.bits == want_key {
+                tot += s.dropped_items[i].stack.amount
+            }
+            i += 1u64
+        }
+        tot
+    }
+}
+
+priv fn cst_count_player_item(pid: u32, item_hash: u64, meta_id: u32) -> i64 needs { marrow.WorldRead } {
+    let tot: i64 = 0i64
+    let i: u16 = 0u16
+    while i < 36u16 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, i)
+        if !marrow.stack_handle_is_empty(sh)
+            && sh.key.bits == item_hash
+            && (sh.aux_val & 0xFFFF_FFFFu64).to_u32() == meta_id
+        {
+            tot += sh.amount
+        }
+        i += 1u16
+    }
+    tot
+}
+
+test "sd_save_pending_drops_roundtrip_and_flags_validation" {
+    let cfg: SdConfig = SdConfig.defaults()
+    let w: SdWorld = SdWorld.new()
+    let ms: SdMetaStore = SdMetaStore.new()
+    let ext: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let empty_pd: [PendingDrop; 0] = []
+
+    // Empty pending_drops keeps header flags == 0 and matches encode_world_save_ext.
+    let b0: Vec<u8> = encode_world_save_full(w, ms, ext, empty_pd)
+    let b_ext: Vec<u8> = encode_world_save(w, ms)
+    assert b0.len() == b_ext.len()
+    assert wire.get_u16_le(b0.view_of(), 6u64) == 0u16
+
+    // Non-empty pending_drops sets SD_SAVE_FLAG_PENDING_DROPS and round-trips + remaps meta_id.
+    let pick: u64 = content.id_hash_full("minecraft:diamond_pickaxe")
+    let pds: [PendingDrop; 1] = [PendingDrop {
+        pos: BlockCoord.new(0i32, 4i32, 64i32, -2i32),
+        stack: SdStack.new(pick, 7u32, 1u16, 1i64),
+    }]
+    let ext2: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let b1: Vec<u8> = encode_world_save_full(w, ms, ext2, pds)
+    assert wire.get_u16_le(b1.view_of(), 6u64) == SD_SAVE_FLAG_PENDING_DROPS
+    let .Some((_w2, _ms2, _e2, got_pd)) = decode_world_save_full(b1.view_of(), cfg) else { assert false; return }
+    let rpd: Vec<PendingDrop> = move got_pd
+    assert rpd.len() == 1u64
+    assert rpd[0u64].pos == BlockCoord.new(0i32, 4i32, 64i32, -2i32)
+    assert rpd[0u64].stack.item_hash == pick && rpd[0u64].stack.meta_id == 7u32 && rpd[0u64].stack.count == 1i64
+    let remap: Map<u32, u32> = Map.new<u32, u32>()
+    remap.insert(7u32, 42u32)
+    remap_pending_drop_meta_ids(mut rpd, remap)
+    assert rpd[0u64].stack.meta_id == 42u32
+
+    // Unknown header flag bit is rejected even with recomputed CRC.
+    let badf: Vec<u8> = b0.clone()
+    wire.put_u16_le(mut badf.view_of_mut(), 6u64, 2u16)
+    let bl: u64 = badf.len() - 4u64
+    let nc: u32 = crc32_ieee(badf.view_of()[0u64..bl])
+    wire.put_u32_le(mut badf.view_of_mut(), bl, nc)
+    assert decode_world_save_full(badf.view_of(), cfg) is .None
+}
+
+test "sd_simhost_fuzz_conservation_leave_reload_and_faults" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let ft_h: u64 = ids.block_hash(BLK_FRAMING_TABLE)
+    let oak1: u64 = ids.block_hash(0u32)
+    let cobble: u64 = content.id_hash_full("minecraft:cobblestone")
+    let pick: u64 = content.id_hash_full("minecraft:diamond_pickaxe")
+    let ingot: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let dirt: u64 = content.id_hash_full("minecraft:dirt")
+    let ch: u64 = marrow.channel_hash(SD_NET_CHANNEL_NAME)
+
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place framing table at (0,64,2) and open it for player 1 (session_id = 1).
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, ft_h, ft_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, ft_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(cobble), amount: 21i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, marrow.StackHandle { key: resource.key_from_bits(pick), amount: 1i64, aux_val: 2u64 })
+    }
+
+    // 1. Rejected set_player_slot on pickup (repro-2) must roll back without duping onto cursor.
+    let pick_cobble: Vec<u8> = encode_c2s(.ScreenClick { session_id: 1u32, zone: REGION_PLAYER, slot: 0u8, action: CLICK_PICKUP_ALL, arg: 0u8 })
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+    marrow.sim_push_packet(sim, ch, 1u32, pick_cobble.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 21i64
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].screen.carried.is_empty()
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    marrow.sim_clear_faults(sim)
+
+    // 2. Carried stack survives player leave + save/reload (repro-3..7); unrelated player leave does not close.
+    let pick_axe: Vec<u8> = encode_c2s(.ScreenClick { session_id: 1u32, zone: REGION_PLAYER, slot: 4u8, action: CLICK_PICKUP_ALL, arg: 0u8 })
+    marrow.sim_push_packet(sim, ch, 1u32, pick_axe.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 4u16))
+    }
+    marrow.sim_set_event_context(sim, cst_ev(12u16, 2u32, 0i32, 0i32, 0i32, 0u8, 0u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_player_leave()
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].screen.kind == .Framing && sl[0u64].screen.carried.count == 1i64
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    marrow.sim_set_event_context(sim, cst_ev(12u16, 1u32, 0i32, 0i32, 0i32, 0u8, 0u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_player_leave()
+        on_world_save()
+        on_world_load()
+        assert cst_count_player_item(1u32, pick, 2u32) == 1i64
+        assert cst_count_player_item(1u32, cobble, 0u32) == 21i64
+    }
+
+    // 3. Carried stack when BOTH set_player_slot and drop_item fail during leave+save is persisted
+    //    in SDW1 pending_drops and flushed on the next fault-free server tick after reload.
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, ft_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldWrite.set_player_slot(1u32, 7u16, marrow.StackHandle { key: resource.key_from_bits(ingot), amount: 23i64, aux_val: 3u64 })
+    }
+    let half_ingot: Vec<u8> = encode_c2s(.ScreenClick { session_id: 2u32, zone: REGION_PLAYER, slot: 7u8, action: CLICK_PICKUP_HALF, arg: 0u8 })
+    marrow.sim_push_packet(sim, ch, 1u32, half_ingot.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 7u16).amount == 11i64
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM))
+    marrow.sim_set_event_context(sim, cst_ev(12u16, 1u32, 0i32, 0i32, 0i32, 0u8, 0u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_player_leave()
+        on_world_save()
+    }
+    marrow.sim_clear_faults(sim)
+    provide { marrow.SimHost(sim) } {
+        on_world_load()
+        on_server_tick()
+        assert cst_count_player_item(1u32, ingot, 3u32) == 11i64
+    }
+    assert cst_count_dropped(sim, ingot, 3u32) == 12i64
+
+    // 4. Debit-first hotbar swap never dupes or voids when set_player_slot fails mid-swap.
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, ft_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldWrite.set_player_slot(1u32, 10u16, marrow.StackHandle { key: resource.key_from_bits(dirt), amount: 15i64, aux_val: 0u64 })
+    }
+    let swap_pkt: Vec<u8> = encode_c2s(.ScreenClick { session_id: 3u32, zone: REGION_PLAYER, slot: 10u8, action: CLICK_HOTBAR_SWAP, arg: 0u8 })
+    // Allow step 1 (slot 10 <- empty), fail step 2 and restore, forcing deferred drop of dirt.
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 2u16))
+    marrow.sim_push_packet(sim, ch, 1u32, swap_pkt.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert cst_count_player_item(1u32, cobble, 0u32) == 21i64
+        assert cst_count_player_item(1u32, dirt, 0u32) + cst_count_dropped(sim, dirt, 0u32) == 15i64
+    }
+    marrow.sim_clear_faults(sim)
+
+    // 5. Partial failure on CLICK_PICKUP_ALL_MATCHING only adds debited slots to cursor.
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.set_player_slot(1u32, 11u16, marrow.StackHandle { key: resource.key_from_bits(cobble), amount: 10i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(1u32, 12u16, marrow.StackHandle { key: resource.key_from_bits(cobble), amount: 9i64, aux_val: 0u64 })
+    }
+    let p_c0: Vec<u8> = encode_c2s(.ScreenClick { session_id: 3u32, zone: REGION_PLAYER, slot: 0u8, action: CLICK_PICKUP_ALL, arg: 0u8 })
+    marrow.sim_push_packet(sim, ch, 1u32, p_c0.view_of())
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    let gather_pkt: Vec<u8> = encode_c2s(.ScreenClick { session_id: 3u32, zone: REGION_PLAYER, slot: 11u8, action: CLICK_PICKUP_ALL_MATCHING, arg: 0u8 })
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+    marrow.sim_push_packet(sim, ch, 1u32, gather_pkt.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        let cc: i64 = sl[0u64].screen.carried.count
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+        assert cc == 31i64
+        assert cst_count_player_item(1u32, cobble, 0u32) + cc == 40i64
+    }
+    marrow.sim_clear_faults(sim)
+
+    // 6. Committed break on framing_table (repro-1) leaves vanilla self-drop unsuppressed
+    //    (no 0-drop, no explosion dupe) and still spills stored input slots.
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        sl[0u64].world.tables[0u64].inputs[1u64] = SdStack.new(cobble, 0u32, 64u16, 5i64)
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.vanilla_drops_suppressed = false }
+    marrow.sim_set_event_context(sim, cst_ev(21u16, 1u32, 0i32, 64i32, 2i32, 0u8, 8u32, ft_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_break()
+        // Carried 31 cobble refunded to player; 5 input cobble dropped; 0 mod self-drop.
+        assert cst_count_player_item(1u32, cobble, 0u32) == 40i64
+    }
+    let ft_sup_committed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.vanilla_drops_suppressed }
+    assert !ft_sup_committed
+    assert cst_count_dropped(sim, ft_h, 0u32) == 0i64
+    assert cst_count_dropped(sim, cobble, 0u32) == 5i64
+
+    // 7. Direct player break on framing_table suppresses vanilla drops and retries a failed drop_item.
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, ft_h, ft_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.vanilla_drops_suppressed = false }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+    marrow.sim_set_event_context(sim, cst_ev(21u16, 1u32, 0i32, 64i32, 2i32, 0u8, 0u32, ft_h, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    let ft_sup_player: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.vanilla_drops_suppressed }
+    assert ft_sup_player
+    assert cst_count_dropped(sim, ft_h, 0u32) == 0i64
+    marrow.sim_clear_faults(sim)
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    assert cst_count_dropped(sim, ft_h, 0u32) == 1i64
+
+    // 8. Rejected set_player_slot on drawer deposit does not dupe into the drawer, and a
+    //    committed break on a filled drawer (no vanilla loot table) drops the stateful drawer.
+    marrow.sim_set_event_context(sim, cst_ev(20u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(cobble), amount: 16i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+    marrow.sim_set_event_context(sim, cst_ev(22u16, 1u32, 0i32, 64i32, 2i32, content.FACE_NORTH, 0u32, oak1, cobble, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 16i64
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].world.drawers[0u64].slot_stored_count(0u64) == 0i64
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    assert marrow.sim_faults(sim).count == 0u16
+    marrow.sim_clear_faults(sim)
+    // Advance past DOUBLE_CLICK_TICKS, then deposit cleanly so the drawer holds 16 cobble.
+    provide { marrow.SimHost(sim) } {
+        let tk: u64 = 0u64
+        while tk < DOUBLE_CLICK_TICKS + 1u64 {
+            on_server_tick()
+            tk += 1u64
+        }
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        assert sl[0u64].world.drawers[0u64].slot_stored_count(0u64) == 16i64
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    let drops_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.dropped_items.len() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.vanilla_drops_suppressed = false }
+    marrow.sim_set_event_context(sim, cst_ev(21u16, 1u32, 0i32, 64i32, 2i32, 0u8, 8u32, oak1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_break()
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.vanilla_drops_suppressed }
+    let (drops_after, drop_key, drop_amt): (u64, resource.ResourceKey, i64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, resource.ResourceKey, i64)>(sim) { s =>
+            let n: u64 = s.dropped_items.len()
+            let last: marrow.DroppedItem = s.dropped_items[n - 1u64]
+            (n, last.stack.key, last.stack.amount)
+        }
+    assert drops_after == drops_before + 1u64
+    assert drop_amt == 1i64
+    let drop_mid: u32 = resource.key_meta_hash(drop_key)
+    assert is_sd_meta_id(drop_mid)
+    assert resource.key_id(drop_key) == content.canonical_fold_id28(oak1)
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        let .Some(restored) = sl[0u64].meta.get_drawer(drop_mid, 0u32, BlockCoord.new(0i32, 0i32, 64i32, 2i32), content.FACE_NORTH, sl[0u64].cfg) else {
+            marrow.state_release<std.Box<SdLiveState>>(move lease)
+            assert false
+            return
+        }
+        assert restored.slot_stored_count(0u64) == 16i64
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+        on_shutdown()
+    }
+}
