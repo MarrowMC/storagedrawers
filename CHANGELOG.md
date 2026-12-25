@@ -2,6 +2,34 @@
 
 All notable changes to Storage Drawers (Unofficial Marrow Port) are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+Patch release for Marrow `v0.3.9` (`sdk: "^0.3.8"`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`). Fixes dim 3D drawer overlay lighting in daylight, explicitly enables bundled `c:*` common tags in `marrow.blood`, and ships the item-conservation fixes from [#3](https://github.com/MarrowMC/storagedrawers/pull/3).
+
+### Rendering
+
+#### Bug fixes
+
+- Packed `MeshInstance.light_mat` block and sky light levels with `marrow.pack_mesh_light` (`0..240`) instead of raw `0..15` values, restoring full daylight brightness on trim status icons, fill-level bars, hopper tops, and missing-slot overlays while keeping dark-room `Illumination Upgrade` contrast accurate.
+
+### Item Conservation and Persistence
+
+#### Bug fixes
+
+- Refunded carried cursor stacks on player disconnect (`.PlayerLeave`) and offline world save instead of dropping them on world load ([#3](https://github.com/MarrowMC/storagedrawers/pull/3)).
+- Retried and persisted failed `WorldWrite.drop_item` calls in `SDW1` v2 saves behind `SD_SAVE_FLAG_PENDING_DROPS` ([#3](https://github.com/MarrowMC/storagedrawers/pull/3)).
+- Checked `WorldWrite.set_player_slot` and `MCP1` mirroring across screen clicks, deposits, and item-consuming interactions with rollback and partial-move accounting ([#3](https://github.com/MarrowMC/storagedrawers/pull/3)).
+- Kept drops on committed breaks for drawers and framed blocks without vanilla loot tables, and only suppressed vanilla drops on non-committed Framing Table breaks while always spilling input slots ([#3](https://github.com/MarrowMC/storagedrawers/pull/3)).
+
+### Packaging and Compatibility
+
+#### Improvements
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` bundles the `c:*` common tags referenced by Storage Drawers recipes and advancements.
+- Bumped `sdk` to `^0.3.8` and verified against Marrow `v0.3.9` (`40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

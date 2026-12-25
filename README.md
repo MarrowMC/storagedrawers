@@ -54,8 +54,8 @@ See [`PARITY.md`](./PARITY.md) for the full upstream parity manifest and
 ## Compatibility
 
 - **Minecraft:** `26.4.1` (standalone vanilla, no other mod loader required)
-- **Marrow:** `v0.3.8+` (built and verified against post-`v0.3.7` `main` `94aee11e`,
-  `sdk: "^0.3.7"`, `SDK_SCHEMA_HASH = 0x64A2ADAA27C2D0CB`)
+- **Marrow:** `v0.3.9+` (built and verified against `40b25370`,
+  `sdk: "^0.3.8"`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Side:** Both (client and server)
 
 ## Build and Test

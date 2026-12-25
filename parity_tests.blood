@@ -274,3 +274,18 @@ test "sd_simhost_craft_eval_keyring_stack_click_tooltip_and_v2_remap" {
     remap_world_meta_ids(mut w2, rm)
     assert w2.drawers[0u64].slots[0u64].meta_id == 999u32
 }
+test "sd_overlay_mesh_instance_packs_light_0_to_240" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cam: marrow.CameraPose = provide { marrow.SimHost(sim) } { marrow.Gpu.camera_pose() }
+    let uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let day: marrow.MeshInstance = rnd_make_inst([0.5f64, 64.5f64, 0.0f64], cam, q, 1.0f32, 1.0f32, uv, 0xFFFF_FFFFu32, 0u8, 15u8)
+    assert day.light_mat[0u64] == 0u8 && day.light_mat[1u64] == 240u8 && day.light_mat[2u64] == 0u8 && day.light_mat[3u64] == 255u8
+    let lit: marrow.MeshInstance = rnd_make_inst([0.5f64, 64.5f64, 0.0f64], cam, q, 1.0f32, 1.0f32, uv, 0xFFFF_FFFFu32, 13u8, 0u8)
+    assert lit.light_mat[0u64] == 208u8 && lit.light_mat[1u64] == 0u8
+    let dim: marrow.MeshInstance = rnd_make_inst([0.5f64, 64.5f64, 0.0f64], cam, q, 1.0f32, 1.0f32, uv, 0xFFFF_FFFFu32, 1u8, 0u8)
+    assert dim.light_mat[0u64] == 16u8 && dim.light_mat[1u64] == 0u8
+    let hi: marrow.MeshInstance = rnd_make_inst([0.5f64, 64.5f64, 0.0f64], cam, q, 1.0f32, 1.0f32, uv, 0xFFFF_FFFFu32, 20u8, 99u8)
+    assert hi.light_mat[0u64] == 240u8 && hi.light_mat[1u64] == 240u8
+}
