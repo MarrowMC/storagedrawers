@@ -25,6 +25,7 @@ Mod {
         .ClientTick,
         .Input,
         .PlayerJoin,
+        .PlayerLeave,
         .BlockPlace,
         .BlockBreak,
         .BlockInteract,

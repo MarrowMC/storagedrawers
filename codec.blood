@@ -14,6 +14,18 @@ pub const SD_SAVE_MAGIC: u32 = 0x3157_4453u32
 /// Current `SDW1` save format version (v2 adds keybutton attach/facing and external vanilla `MCP1` patches).
 pub const SD_SAVE_VERSION: u16 = 2u16
 
+/// `SDW1` v2 header flag indicating a trailing section of deferred `PendingDrop` entries.
+pub const SD_SAVE_FLAG_PENDING_DROPS: u16 = 1u16 << 0u16
+
+/// Deferred world item drop retained for retry after a failed `WorldWrite.drop_item`.
+@derive(Copy, Eq)
+pub struct PendingDrop {
+    /// Block coordinate where the item should spawn.
+    pub pos: BlockCoord
+    /// Exact item stack (including `meta_id`) awaiting drop.
+    pub stack: SdStack
+}
+
 /// Maximum accepted `SDW1` save blob size (`16 MiB`).
 pub const SD_SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
@@ -888,10 +900,28 @@ pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
 
 /// Encodes `w`, `ms`, and exported external (JVM-range) vanilla `MCP1` patches into `SDW1` v2.
 pub fn encode_world_save_ext(w: SdWorld, ms: SdMetaStore, ext_metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let empty_drops: [PendingDrop; 0] = []
+    encode_world_save_full(w, ms, ext_metas, empty_drops)
+}
+
+/// Encodes `w`, `ms`, external vanilla `MCP1` patches, and any deferred `pending_drops` into `SDW1` v2.
+/// When `pending_drops` is empty, the header flags stay `0` and output matches `encode_world_save_ext`.
+pub fn encode_world_save_full(
+    w: SdWorld,
+    ms: SdMetaStore,
+    ext_metas: Vec<(u32, Vec<u8>)>,
+    pending_drops: [PendingDrop],
+) -> Vec<u8> {
+    let pd_len: u64 = if pending_drops.len() > SD_SAVE_MAX_NODES.to_u64() {
+        SD_SAVE_MAX_NODES.to_u64()
+    } else {
+        pending_drops.len()
+    }
+    let flags: u16 = if pd_len > 0u64 { SD_SAVE_FLAG_PENDING_DROPS } else { 0u16 }
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     b.push_u32_le(SD_SAVE_MAGIC)
     b.push_u16_le(SD_SAVE_VERSION)
-    b.push_u16_le(0u16)
+    b.push_u16_le(flags)
 
     // 1. Drawers
     b.push_u32_le(w.drawers.len().to_u32())
@@ -986,6 +1016,17 @@ pub fn encode_world_save_ext(w: SdWorld, ms: SdMetaStore, ext_metas: Vec<(u32, V
         ei += 1u64
     }
 
+    // 9. Optional deferred world item drops (only written when non-empty).
+    if pd_len > 0u64 {
+        b.push_u32_le(pd_len.to_u32())
+        let pi: u64 = 0u64
+        while pi < pd_len {
+            cdc_w_coord(mut b, pending_drops[pi].pos)
+            cdc_w_stack(mut b, pending_drops[pi].stack)
+            pi += 1u64
+        }
+    }
+
     let crc: u32 = crc32_ieee(b.view_of())
     b.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move b)
@@ -1002,6 +1043,15 @@ pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaSto
 
 /// Decodes `SDW1` v1 or v2, also returning exported external vanilla `MCP1` entries for re-interning.
 pub fn decode_world_save_ext(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaStore, Vec<(u32, Vec<u8>)>)> {
+    let .Some((w, ms, ext, _pd)) = decode_world_save_full(raw, cfg) else { return .None }
+    .Some((move w, move ms, move ext))
+}
+
+/// Decodes and validates an `SDW1` save blob including external `MCP1` patches and deferred `PendingDrop`s.
+pub fn decode_world_save_full(
+    raw: [u8],
+    cfg: SdConfig,
+) -> Option<(SdWorld, SdMetaStore, Vec<(u32, Vec<u8>)>, Vec<PendingDrop>)> {
     if raw.len() < 12u64 || raw.len() > SD_SAVE_MAX_BYTES {
         return .None
     }
@@ -1015,7 +1065,12 @@ pub fn decode_world_save_ext(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMet
     let magic: u32 = cdc_r_u32(mut r, body)
     let ver: u16 = cdc_r_u16(mut r, body)
     let flags: u16 = cdc_r_u16(mut r, body)
-    if !r.ok || magic != SD_SAVE_MAGIC || (ver != 1u16 && ver != SD_SAVE_VERSION) || flags != 0u16 {
+    let bad_flags: bool = if ver == 1u16 {
+        flags != 0u16
+    } else {
+        (flags & (~SD_SAVE_FLAG_PENDING_DROPS)) != 0u16
+    }
+    if !r.ok || magic != SD_SAVE_MAGIC || (ver != 1u16 && ver != SD_SAVE_VERSION) || bad_flags {
         return .None
     }
     let w: SdWorld = SdWorld.new()
@@ -1150,11 +1205,27 @@ pub fn decode_world_save_ext(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMet
         }
     }
 
+    let pending_drops: Vec<PendingDrop> = Vec.new<PendingDrop>()
+    if (flags & SD_SAVE_FLAG_PENDING_DROPS) != 0u16 {
+        let pn: u32 = cdc_r_u32(mut r, body)
+        if !r.ok || pn > SD_SAVE_MAX_NODES { return .None }
+        let pi: u32 = 0u32
+        while pi < pn && r.ok {
+            let ppos: BlockCoord = cdc_r_coord(mut r, body)
+            let pst: SdStack = cdc_r_stack(mut r, body)
+            if !r.ok || pst.is_empty() || pst.meta_id == 0xFFFF_FFFFu32 {
+                return .None
+            }
+            pending_drops.push(PendingDrop { pos: ppos, stack: pst })
+            pi += 1u32
+        }
+    }
+
     if !r.ok || r.pos != body.len() {
         return .None
     }
     w.rebuild_indices()
-    .Some((move w, move ms, move ext))
+    .Some((move w, move ms, move ext, move pending_drops))
 }
 
 priv fn cdc_remap_id(remap: Map<u32, u32>, mid: u32) -> u32 {
@@ -1188,6 +1259,16 @@ pub fn remap_world_meta_ids(mut w: SdWorld, remap: Map<u32, u32>) {
             s += 1u64
         }
         fi += 1u64
+    }
+}
+
+/// Remaps external (JVM-range) `meta_id`s across deferred `PendingDrop` entries after load.
+pub fn remap_pending_drop_meta_ids(mut drops: Vec<PendingDrop>, remap: Map<u32, u32>) {
+    if remap.is_empty() { return }
+    let i: u64 = 0u64
+    while i < drops.len() {
+        drops[i].stack.meta_id = cdc_remap_id(remap, drops[i].stack.meta_id)
+        i += 1u64
     }
 }
 

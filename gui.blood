@@ -589,11 +589,13 @@ priv fn gui_click_framing(
         } else if act == CLICK_HOTBAR_SWAP {
             if arg <= 8u8 && arg.to_u64() != su {
                 let hb: u64 = arg.to_u64()
-                let tmp: SdStack = inv[su]
-                inv[su] = inv[hb]
-                inv[hb] = tmp
-                out.dirty_inv_mask = out.dirty_inv_mask | (1u64 << su) | (1u64 << hb)
-                out.changed = true
+                if !inv[su].is_empty() || !inv[hb].is_empty() {
+                    let tmp: SdStack = inv[su]
+                    inv[su] = inv[hb]
+                    inv[hb] = tmp
+                    out.dirty_inv_mask = out.dirty_inv_mask | (1u64 << su) | (1u64 << hb)
+                    out.changed = true
+                }
             }
         } else if act == CLICK_PICKUP_ALL_MATCHING {
             if gui_gather_matching(mut inv, mut out.dirty_inv_mask, mut carried) {
