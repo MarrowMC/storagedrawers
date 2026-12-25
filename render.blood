@@ -328,7 +328,7 @@ priv fn rnd_make_inst(
         scale_yz: [sy, 1.0f32],
         uv_rect: uv_rect,
         rgba_le: rgba_le,
-        light_mat: [bl, sl, 0u8, 255u8],
+        light_mat: [marrow.pack_mesh_light(bl), marrow.pack_mesh_light(sl), 0u8, 255u8],
         meta: [0u16, 0u16, marrow.MESH_FLAG_UNSHADED | marrow.MESH_FLAG_WORLD_LIT, 0u16],
     }
 }

@@ -2,7 +2,7 @@
 Mod {
     id: "storagedrawers"
     name: "Storage Drawers (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Interactive compartment storage: 1x1, 1x2, 2x2, half, compacting, and framed drawers, controllers, upgrades, keys, and keyrings. Unofficial Marrow port of Storage Drawers."
     license: "MIT"
     authors: ["MarrowMC"]
@@ -15,8 +15,9 @@ Mod {
         Link { key: "upstream", url: "https://github.com/jaquadro/StorageDrawers" },
     ]
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
+    include_c_tags: true
     caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
     hooks: [
         .Init,
