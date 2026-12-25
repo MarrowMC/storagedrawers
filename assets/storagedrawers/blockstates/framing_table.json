@@ -1,33 +1,33 @@
 {
   "variants": {
-    "active=false,facing=north": {
-      "model": "storagedrawers:block/framing_table_right"
-    },
-    "active=true,facing=north": {
+    "facing=north,part=left": {
       "model": "storagedrawers:block/framing_table_left"
     },
-    "active=false,facing=east": {
-      "model": "storagedrawers:block/framing_table_right",
-      "y": 90
-    },
-    "active=true,facing=east": {
+    "facing=east,part=left": {
       "model": "storagedrawers:block/framing_table_left",
       "y": 90
     },
-    "active=false,facing=south": {
-      "model": "storagedrawers:block/framing_table_right",
-      "y": 180
-    },
-    "active=true,facing=south": {
+    "facing=south,part=left": {
       "model": "storagedrawers:block/framing_table_left",
       "y": 180
     },
-    "active=false,facing=west": {
-      "model": "storagedrawers:block/framing_table_right",
+    "facing=west,part=left": {
+      "model": "storagedrawers:block/framing_table_left",
       "y": 270
     },
-    "active=true,facing=west": {
-      "model": "storagedrawers:block/framing_table_left",
+    "facing=north,part=right": {
+      "model": "storagedrawers:block/framing_table_right"
+    },
+    "facing=east,part=right": {
+      "model": "storagedrawers:block/framing_table_right",
+      "y": 90
+    },
+    "facing=south,part=right": {
+      "model": "storagedrawers:block/framing_table_right",
+      "y": 180
+    },
+    "facing=west,part=right": {
+      "model": "storagedrawers:block/framing_table_right",
       "y": 270
     }
   }

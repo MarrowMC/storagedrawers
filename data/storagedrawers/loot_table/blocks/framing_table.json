@@ -12,7 +12,7 @@
               "condition": "minecraft:block_state_property",
               "block": "storagedrawers:framing_table",
               "properties": {
-                "active": "false"
+                "part": "right"
               }
             }
           ]

@@ -30,6 +30,41 @@ pub struct CustomCraftResult {
     pub payload: CustomCraftPayload
 }
 
+/// Evaluates a specific `marrow:custom_crafting` recipe identified by `recipe_hash`.
+pub fn match_custom_recipe_by_hash(
+    recipe_hash: u64,
+    width: u32,
+    height: u32,
+    grid: [SdStack],
+    ids: IdCatalog,
+    meta: SdMetaStore,
+    cfg: SdConfig,
+    has_ftb_provider: bool,
+) -> Option<CustomCraftResult> {
+    if width == 0u32 || height == 0u32 || width > 3u32 || height > 3u32 {
+        return .None
+    }
+    if grid.len() < (width * height).to_u64() {
+        return .None
+    }
+    if recipe_hash == content.id_hash_full("storagedrawers:keyring") {
+        return rec_match_keyring(width, height, grid, ids)
+    }
+    if recipe_hash == content.id_hash_full("storagedrawers:remote_group_upgrade") {
+        return rec_match_remote_group(width, height, grid, ids, meta)
+    }
+    if recipe_hash == content.id_hash_full("storagedrawers:personal_key_cycle") {
+        return rec_match_personal_cycle(width, height, grid, ids, has_ftb_provider)
+    }
+    if recipe_hash == content.id_hash_full("storagedrawers:add_upgrade") {
+        return rec_match_add_upgrade(width, height, grid, ids, meta, cfg)
+    }
+    if recipe_hash == content.id_hash_full("storagedrawers:add_detached_upgrade") {
+        return rec_match_add_detached_upgrade(width, height, grid, ids, meta, cfg)
+    }
+    .None
+}
+
 /// Evaluates all 5 Storage Drawers custom crafting recipes against a `width x height`
 /// (`1..=3` each) row-major grid of `SdStack`s.
 pub fn match_custom_recipe(

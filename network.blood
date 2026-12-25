@@ -1054,9 +1054,9 @@ pub fn drawer_left_click_extract(
     }
     let su: u64 = slot.to_u64()
     let (ph, _pm, pms): (u64, u32, u16) = d.slot_proto(su)
-    if ph == 0u64 {
-        // Empty front slot: cancel Creative instant-break on front face slot, extract nothing.
-        return LeftClickOutcome { cancel_break: true, extracted: SdStack.empty() }
+    if ph == 0u64 || d.slot_stored_count(su) <= 0i64 {
+        // Empty slot: do not extract; caller decides whether to cancel in Creative if other slots hold items.
+        return LeftClickOutcome { cancel_break: d.has_stored_items(), extracted: SdStack.empty() }
     }
     let alt: bool = prefs.invert_shift != sneaking
     let want: i64 = if alt { pms.to_i64() } else { 1i64 }

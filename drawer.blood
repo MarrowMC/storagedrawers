@@ -190,6 +190,18 @@ pub fn FrameData.is_empty(f: FrameData) -> bool {
     f.side_hash == 0u64 && f.trim_hash == 0u64 && f.front_hash == 0u64
 }
 
+/// Returns the effective trim material hash (falls back to `side_hash` when unset).
+@budget(max_heap_allocs: 0)
+pub fn FrameData.effective_trim(f: FrameData) -> u64 {
+    if f.trim_hash != 0u64 { f.trim_hash } else { f.side_hash }
+}
+
+/// Returns the effective front material hash (falls back to `side_hash` when unset).
+@budget(max_heap_allocs: 0)
+pub fn FrameData.effective_front(f: FrameData) -> u64 {
+    if f.front_hash != 0u64 { f.front_hash } else { f.side_hash }
+}
+
 /// Contents of a pulled `detached_drawer` / `detached_drawer_full` item.
 @derive(Copy, Eq)
 pub struct DetachedDrawerData {
@@ -754,8 +766,10 @@ pub struct DrawerNode {
     pub last_left_player: PlayerUuid
     /// Next server tick eligible for hopper/magnet pickup.
     pub next_pickup_tick: u64
-    /// Last emitted redstone/comparator level (`0..=15`, `255` = unsynced).
+    /// Last emitted direct redstone level (`0..=15`, `255` = unsynced).
     pub last_signal: u8
+    /// Last emitted comparator analog level (`0..=15`, `255` = unsynced).
+    pub last_comparator: u8
     /// Last synced compacting `tier` blockstate (`0..=2`, `255` = unsynced).
     pub last_comp_tier: u8
 }
@@ -780,6 +794,7 @@ pub fn DrawerNode.new(pos: BlockCoord, block_idx: u32, facing: u8, cfg: SdConfig
         last_left_player: PlayerUuid.none(),
         next_pickup_tick: 0u64,
         last_signal: 255u8,
+        last_comparator: 255u8,
         last_comp_tier: 255u8,
     }
 }
@@ -1890,13 +1905,15 @@ pub struct FramingTableNode {
     pub facing: u8
     /// Input slots: `0` = source block, `1` = side material, `2` = trim material, `3` = front material.
     pub inputs: [SdStack; 4]
+    /// Cached interned `meta_id` (with `marrow:materials`) for the live output/tabletop preview (not persisted).
+    pub preview_meta_id: u32 = 0u32
 }
 
 /// Creates an empty `FramingTableNode`.
 @budget(max_heap_allocs: 0)
 pub fn FramingTableNode.new(pos: BlockCoord, facing: u8) -> FramingTableNode {
     let f: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
-    FramingTableNode { pos: pos, facing: f, inputs: [SdStack.empty(); 4] }
+    FramingTableNode { pos: pos, facing: f, inputs: [SdStack.empty(); 4], preview_meta_id: 0u32 }
 }
 
 /// Returns the coordinate of the `LEFT` (`active=true`) partner half.
@@ -1973,6 +1990,10 @@ pub struct KeyButtonNode {
     pub block_idx: u32
     /// Direction pointing INTO the supporting block (`0..5`).
     pub support_face: u8
+    /// Upstream `face` property (`ATTACH_FLOOR=0`, `ATTACH_WALL=1`, `ATTACH_CEILING=2`).
+    pub attach_face: u8 = 1u8
+    /// Upstream horizontal `facing` property (`2..=5`).
+    pub horiz_facing: u8 = 2u8
     /// True while momentarily depressed.
     pub powered: bool
     /// Server tick when the button pops back out (`powered = false`).

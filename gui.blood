@@ -245,7 +245,7 @@ pub fn apply_screen_click(
 ) -> ClickOutcome {
     match kind {
         .Drawer => gui_click_drawer(pos, zone, slot, action, arg, mut w, meta, mut inv, mut carried, cfg, ids, ic, comp_reg),
-        .Framing => gui_click_framing(pos, zone, slot, action, arg, mut w, mut meta, mut inv, mut carried, cfg, ids),
+        .Framing => gui_click_framing(pos, zone, slot, action, arg, mut w, mut meta, mut inv, mut carried, cfg, ids, ic),
         .None => gui_out_none(),
     }
 }
@@ -454,6 +454,7 @@ priv fn gui_build_framed_output(
     t: FramingTableNode,
     mut meta: SdMetaStore,
     ids: IdCatalog,
+    ic: ItemCatalog,
     cfg: SdConfig,
 ) -> Option<(SdStack, u32)> {
     let .Some((tgt_bi, fd)) = t.preview(ids, cfg) else { return .None }
@@ -465,12 +466,12 @@ priv fn gui_build_framed_output(
                 let copy_d: DrawerNode = nd
                 copy_d.frame = fd
                 copy_d.block_idx = tgt_bi
-                meta.intern_drawer(copy_d)
+                meta.intern_drawer_with_catalog(copy_d, ids, ic)
             }
-            .None => meta.intern_frame(fd),
+            .None => meta.intern_frame_with_catalog(fd, ids, ic),
         }
     } else {
-        meta.intern_frame(fd)
+        meta.intern_frame_with_catalog(fd, ids, ic)
     }
     let ms: u16 = if block_is_drawer(tgt_sp) && meta.is_filled_drawer(out_meta, cfg) { 1u16 } else { 64u16 }
     .Some((SdStack.new(ids.block_hash(tgt_bi), out_meta, ms, 1i64), out_meta))
@@ -488,6 +489,7 @@ priv fn gui_click_framing(
     mut carried: SdStack,
     cfg: SdConfig,
     ids: IdCatalog,
+    ic: ItemCatalog,
 ) -> ClickOutcome {
     let .Some(ti) = w.find_table(pos) else { return gui_out_none() }
     let t: FramingTableNode = w.tables[ti]
@@ -521,7 +523,7 @@ priv fn gui_click_framing(
         } else if su == 4u64 {
             // Craft output slot: atomic consume of 1 from each non-empty input slot.
             if act == CLICK_PICKUP_ALL || act == CLICK_PICKUP_HALF {
-                let .Some((prod, mid)) = gui_build_framed_output(t, mut meta, ids, cfg) else { return out }
+                let .Some((prod, mid)) = gui_build_framed_output(t, mut meta, ids, ic, cfg) else { return out }
                 if carried.is_empty() {
                     let _ = t.consume_one()
                     carried = prod
@@ -536,7 +538,7 @@ priv fn gui_click_framing(
             } else if act == CLICK_QUICK_MOVE {
                 let crafted: u32 = 0u32
                 while crafted < 64u32 {
-                    let .Some((prod, mid)) = gui_build_framed_output(t, mut meta, ids, cfg) else { break }
+                    let .Some((prod, mid)) = gui_build_framed_output(t, mut meta, ids, ic, cfg) else { break }
                     let sim_inv: [SdStack; 36] = inv
                     let sd: u64 = 0u64
                     if !inv_insert_stack(mut sim_inv, mut sd, prod).is_empty() { break }
@@ -672,7 +674,11 @@ priv fn gui_item_view(s: SdStack, ids: IdCatalog, ic: ItemCatalog, show_count: b
         cooldown01: 0.0f32,
         glint: false,
         is_fluid: false,
-        key: s.item_hash,
+        key: if s.meta_id == 0u32 {
+            s.item_hash
+        } else {
+            resource.key_new(.Item, content.canonical_fold_id28(s.item_hash), s.meta_id).bits
+        },
         count_i64: if show_count { s.count } else { 0i64 },
     }
 }
@@ -731,7 +737,7 @@ priv fn gui_draw_player_inv(
             let r: marrow.Rect = marrow.rect(sx, sy, 18.0f32, 18.0f32)
             let sid: str = "sd.pinv.${si}"
             let iv: marrow.ItemView = gui_item_view(inv[si], ids, ic, true)
-            let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, 0u8)
+            let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, marrow.SLOT_FLAG_PLAYER_INV)
             if out_pkt.is_none() {
                 if slot_action_to_click(act) is .Some((ca, carg)) {
                     out_pkt = .Some(.ScreenClick { session_id: session_id, zone: REGION_PLAYER, slot: si.to_u8(), action: ca, arg: carg })
@@ -748,7 +754,7 @@ priv fn gui_draw_player_inv(
         let r: marrow.Rect = marrow.rect(sx, sy, 18.0f32, 18.0f32)
         let sid: str = "sd.phb.${hb}"
         let iv: marrow.ItemView = gui_item_view(inv[hb], ids, ic, true)
-        let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, 0u8)
+        let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, marrow.SLOT_FLAG_PLAYER_INV)
         if out_pkt.is_none() {
             if slot_action_to_click(act) is .Some((ca, carg)) {
                 out_pkt = .Some(.ScreenClick { session_id: session_id, zone: REGION_PLAYER, slot: hb.to_u8(), action: ca, arg: carg })
@@ -833,7 +839,8 @@ pub fn render_active_screen(
             let show_st: SdStack = if ph != 0u64 { SdStack.new(ph, pm, pms, 1i64) } else { SdStack.empty() }
             let iv: marrow.ItemView = gui_item_view(show_st, ids, ic, false)
             let sid: str = "sd.slot.${s}"
-            let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, 0u8)
+            let sfl: u8 = if enabled { 0u8 } else { marrow.SLOT_FLAG_READ_ONLY | marrow.SLOT_FLAG_IGNORED }
+            let act: marrow.SlotAction = marrow.Ui.slot_ex(sid, iv, r, sfl)
             if !enabled {
                 gui_fill(marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32), 0x2222_22AAu32)
             } else if ph != 0u64 {
@@ -924,7 +931,7 @@ pub fn render_active_screen(
                 .None => SdStack.empty(),
             }
             let uid: str = "sd.upg.${ui}"
-            let act: marrow.SlotAction = marrow.Ui.slot_ex(uid, gui_item_view(ust, ids, ic, false), r, 0u8)
+            let act: marrow.SlotAction = marrow.Ui.slot_ex(uid, gui_item_view(ust, ids, ic, false), r, marrow.SLOT_FLAG_IGNORED)
             let locked_upg: bool = e.kind != .None && !d.can_remove_upgrade(ui, cfg)
             if locked_upg {
                 gui_fill(marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32), 0xAA22_2255u32)
@@ -980,10 +987,10 @@ pub fn render_active_screen(
         marrow.Ui.nine_slice(theme.SPR_ARROW_BG, marrow.rect(gx + 102.0f32, gy + 36.0f32, 22.0f32, 15.0f32), 1.0f32, false, 0xFFFF_FFFFu32)
         let out_r: marrow.Rect = marrow.rect(gx + 132.0f32, gy + 34.0f32, 18.0f32, 18.0f32)
         let prev_st: SdStack = match t.preview(ids, cfg) {
-            .Some((tgt_bi, _fd)) => SdStack.new(ids.block_hash(tgt_bi), 0u32, 64u16, 1i64),
+            .Some((tgt_bi, _fd)) => SdStack.new(ids.block_hash(tgt_bi), t.preview_meta_id, 64u16, 1i64),
             .None => SdStack.empty(),
         }
-        let oact: marrow.SlotAction = marrow.Ui.slot_ex("sd.ft.out", gui_item_view(prev_st, ids, ic, false), out_r, 0u8)
+        let oact: marrow.SlotAction = marrow.Ui.slot_ex("sd.ft.out", gui_item_view(prev_st, ids, ic, false), out_r, marrow.SLOT_FLAG_OUTPUT)
         if out_pkt.is_none() {
             if slot_action_to_click(oact) is .Some((ca, carg)) {
                 out_pkt = .Some(.ScreenClick { session_id: sess.session_id, zone: REGION_FRAMING, slot: 4u8, action: ca, arg: carg })

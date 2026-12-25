@@ -1,6 +1,12 @@
 {
   "model": {
-    "type": "minecraft:model",
-    "model": "storagedrawers:block/framed_half_drawers_2"
+    "type": "marrow:retextured",
+    "model": "storagedrawers:block/framed_half_drawers_2",
+    "tint_slots": {
+      "side": 0,
+      "trim": 1,
+      "front": 2
+    },
+    "allow_translucent": true
   }
 }
