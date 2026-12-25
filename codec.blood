@@ -11,8 +11,8 @@ pub const SD_SAVE_BLOB_KEY: u64 = 0x5344_5731_0000_0001u64
 /// Four-byte magic `"SDW1"` (little-endian).
 pub const SD_SAVE_MAGIC: u32 = 0x3157_4453u32
 
-/// Current `SDW1` save format version.
-pub const SD_SAVE_VERSION: u16 = 1u16
+/// Current `SDW1` save format version (v2 adds keybutton attach/facing and external vanilla `MCP1` patches).
+pub const SD_SAVE_VERSION: u16 = 2u16
 
 /// Maximum accepted `SDW1` save blob size (`16 MiB`).
 pub const SD_SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
@@ -50,6 +50,8 @@ pub const PKT_C2S_SCREEN_CLOSE: u8 = 3u8
 pub const PKT_S2C_COUNT_UPDATE: u8 = 10u8
 /// S2C packet: `DrawerSync` (full drawer snapshot for client rendering).
 pub const PKT_S2C_DRAWER_SYNC: u8 = 11u8
+/// S2C packet: `FrameSync` (framed-block material override for client `Gpu.set_block_materials`).
+pub const PKT_S2C_FRAME_SYNC: u8 = 12u8
 
 /// Maximum allowed C2S packet length in bytes.
 pub const SD_NET_MAX_C2S_BYTES: u64 = 64u64
@@ -497,6 +499,10 @@ pub struct SdMetaStore {
     pub table: component.ComponentInternTable
     /// Next candidate `meta_id` to allocate.
     pub next_id: u32
+    /// Maps transient host-assigned `meta_id`s (from `component_merge` / reload) to the
+    /// existing `table` ID holding identical canonical `MCP1` bytes, since
+    /// `ComponentInternTable.insert_with_id` rejects duplicate content under a second ID.
+    pub aliases: Map<u32, u32>
 }
 
 /// Creates an empty `SdMetaStore`.
@@ -504,7 +510,35 @@ pub fn SdMetaStore.new() -> SdMetaStore {
     SdMetaStore {
         table: component.ComponentInternTable.new_blood_range(),
         next_id: SD_META_ID_MIN,
+        aliases: Map.new<u32, u32>(),
     }
+}
+
+/// Resolves an aliased host `meta_id` to its canonical `ms.table` ID.
+@budget(max_heap_allocs: 0)
+pub fn SdMetaStore.resolve_id(ms: SdMetaStore, meta_id: u32) -> u32 {
+    if meta_id == 0u32 { return 0u32 }
+    ms.aliases.lookup(meta_id) ?? meta_id
+}
+
+priv fn cdc_find_existing_by_bytes(ms: SdMetaStore, raw: [u8]) -> Option<u32> {
+    let h: u64 = component.patch_bytes_xxh64(raw)
+    let ids: Vec<u32> = ms.table.iter_ids_sorted()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if ms.table.hash_for_id(mid) is .Some(eh) {
+            if eh == h {
+                if ms.table.lookup_by_id(mid) is .Some(eb) {
+                    if std.bytes.eq(eb, raw) {
+                        return .Some(mid)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// Returns `true` when `meta_id` is inside Storage Drawers' Blood-range band.
@@ -538,6 +572,7 @@ priv fn cdc_intern_patch(mut ms: SdMetaStore, patch: component.ComponentPatch) -
     let i: u64 = 0u64
     while i < ids.len() {
         let mid: u32 = ids[i]
+        if is_sd_meta_id(mid) {
         if ms.table.hash_for_id(mid) is .Some(eh) {
             if eh == h {
                 if ms.table.lookup_by_id(mid) is .Some(eb) {
@@ -546,6 +581,7 @@ priv fn cdc_intern_patch(mut ms: SdMetaStore, patch: component.ComponentPatch) -
                     }
                 }
             }
+        }
         }
         i += 1u64
     }
@@ -566,6 +602,21 @@ priv fn cdc_intern_patch(mut ms: SdMetaStore, patch: component.ComponentPatch) -
     0u32
 }
 
+/// Builds the `marrow:materials` UTF-8 payload (`side=ns:id\ntrim=ns:id\nfront=ns:id\n`)
+/// consumed by `marrow:retextured` item models.
+pub fn encode_frame_materials_text(f: FrameData, ids: IdCatalog, ic: ItemCatalog) -> Vec<u8> {
+    if f.is_empty() { return Vec.new<u8>() }
+    let s_id: str = ic.id_of(ids, f.side_hash)
+    if s_id.is_empty() { return Vec.new<u8>() }
+    let t_id: str = ic.id_of(ids, f.effective_trim())
+    let fr_id: str = ic.id_of(ids, f.effective_front())
+    let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(3u64)
+    pairs.push(("side".clone(), s_id.clone()))
+    pairs.push(("trim".clone(), if t_id.is_empty() { s_id.clone() } else { t_id }))
+    pairs.push(("front".clone(), if fr_id.is_empty() { s_id } else { fr_id }))
+    marrow.encode_material_overrides_text(pairs.view_of())
+}
+
 /// Interns a `DrawerNode` as an `MCP1` `meta_id` (sets `minecraft:max_stack_size = 1`
 /// when `d.has_item_contents()` is true, matching upstream `BlockDrawers.getMainDrop`).
 pub fn SdMetaStore.intern_drawer(mut ms: SdMetaStore, d: DrawerNode) -> u32 {
@@ -577,9 +628,41 @@ pub fn SdMetaStore.intern_drawer(mut ms: SdMetaStore, d: DrawerNode) -> u32 {
         p.set_key(COMP_KEY_FRAME, fb.view_of())
     }
     if d.has_item_contents() {
-        // Unnamed NBT TAG_Int (0x03) + big-endian 1 for `NbtIo.readAnyTag`.
         let one: [u8; 5] = [3u8, 0u8, 0u8, 0u8, 1u8]
         p.set_key("minecraft:max_stack_size", one)
+    }
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `DrawerNode` including `marrow:materials` for `marrow:retextured` icons.
+pub fn SdMetaStore.intern_drawer_with_catalog(mut ms: SdMetaStore, d: DrawerNode, ids: IdCatalog, ic: ItemCatalog) -> u32 {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_drawer_payload(d)
+    p.set_key(COMP_KEY_DRAWER, body.view_of())
+    if !d.frame.is_empty() {
+        let fb: Vec<u8> = encode_frame_payload(d.frame)
+        p.set_key(COMP_KEY_FRAME, fb.view_of())
+        let mt: Vec<u8> = encode_frame_materials_text(d.frame, ids, ic)
+        if !mt.is_empty() {
+            p.set_key(marrow.MATERIAL_OVERRIDES_KEY, mt.view_of())
+        }
+    }
+    if d.has_item_contents() {
+        let one: [u8; 5] = [3u8, 0u8, 0u8, 0u8, 1u8]
+        p.set_key("minecraft:max_stack_size", one)
+    }
+    cdc_intern_patch(mut ms, p)
+}
+
+/// Interns a `FrameData` including `marrow:materials` for `marrow:retextured` icons.
+pub fn SdMetaStore.intern_frame_with_catalog(mut ms: SdMetaStore, f: FrameData, ids: IdCatalog, ic: ItemCatalog) -> u32 {
+    if f.is_empty() { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let body: Vec<u8> = encode_frame_payload(f)
+    p.set_key(COMP_KEY_FRAME, body.view_of())
+    let mt: Vec<u8> = encode_frame_materials_text(f, ids, ic)
+    if !mt.is_empty() {
+        p.set_key(marrow.MATERIAL_OVERRIDES_KEY, mt.view_of())
     }
     cdc_intern_patch(mut ms, p)
 }
@@ -633,7 +716,7 @@ pub fn SdMetaStore.get_drawer(
     cfg: SdConfig,
 ) -> Option<DrawerNode> {
     if meta_id == 0u32 { return .None }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return .None }
     if patch.get_payload(COMP_KEY_DRAWER) is .Some(raw) {
         let .Some(d) = decode_drawer_payload(raw, pos, cfg) else { return .None }
         let out: DrawerNode = d
@@ -660,7 +743,7 @@ pub fn SdMetaStore.get_drawer(
 /// Returns `true` when `meta_id` holds a drawer with stored items (for nesting & heavy checks).
 pub fn SdMetaStore.is_filled_drawer(ms: SdMetaStore, meta_id: u32, cfg: SdConfig) -> bool {
     if meta_id == 0u32 { return false }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return false }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return false }
     let .Some(raw) = patch.get_payload(COMP_KEY_DRAWER) else { return false }
     let .Some(d) = decode_drawer_payload(raw, BlockCoord.new(0i32, 0i32, 0i32, 0i32), cfg) else { return false }
     d.has_stored_items()
@@ -669,7 +752,7 @@ pub fn SdMetaStore.is_filled_drawer(ms: SdMetaStore, meta_id: u32, cfg: SdConfig
 /// Decodes a `DetachedDrawerData` from `meta_id`.
 pub fn SdMetaStore.get_detached(ms: SdMetaStore, meta_id: u32) -> Option<DetachedDrawerData> {
     if meta_id == 0u32 { return .None }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return .None }
     let .Some(raw) = patch.get_payload(COMP_KEY_DETACHED) else { return .None }
     decode_detached_payload(raw)
 }
@@ -677,7 +760,7 @@ pub fn SdMetaStore.get_detached(ms: SdMetaStore, meta_id: u32) -> Option<Detache
 /// Decodes a `KeyringData` from `meta_id`.
 pub fn SdMetaStore.get_keyring(ms: SdMetaStore, meta_id: u32) -> Option<KeyringData> {
     if meta_id == 0u32 { return .None }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return .None }
     let .Some(raw) = patch.get_payload(COMP_KEY_KEYRING) else { return .None }
     decode_keyring_payload(raw)
 }
@@ -685,7 +768,7 @@ pub fn SdMetaStore.get_keyring(ms: SdMetaStore, meta_id: u32) -> Option<KeyringD
 /// Decodes a `ControllerBinding` from `meta_id`.
 pub fn SdMetaStore.get_binding(ms: SdMetaStore, meta_id: u32) -> Option<ControllerBinding> {
     if meta_id == 0u32 { return .None }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return .None }
     let .Some(raw) = patch.get_payload(COMP_KEY_BINDING) else { return .None }
     decode_binding_payload(raw)
 }
@@ -693,12 +776,84 @@ pub fn SdMetaStore.get_binding(ms: SdMetaStore, meta_id: u32) -> Option<Controll
 /// Decodes a `FrameData` from `meta_id`.
 pub fn SdMetaStore.get_frame(ms: SdMetaStore, meta_id: u32) -> Option<FrameData> {
     if meta_id == 0u32 { return .None }
-    let .Some(patch) = ms.table.lookup_patch(meta_id) else { return .None }
+    let .Some(patch) = ms.table.lookup_patch(ms.resolve_id(meta_id)) else { return .None }
     let .Some(raw) = patch.get_payload(COMP_KEY_FRAME) else { return .None }
     decode_frame_payload(raw)
 }
 
-/// Mirrors one Blood-range `meta_id` to the JVM host via `WorldWrite.component_intern`.
+/// Exports a live `meta_id`'s canonical `MCP1` bytes from the host (if present).
+pub fn export_host_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == 0xFFFF_FFFFu32 { return .None }
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut empty)
+    if total <= 0i64 || total.to_u64() > 65_536u64 { return .None }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() { buf.push(0u8); k += 1u64 }
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total { return .None }
+    .Some(buf)
+}
+
+/// Hydrates a host-originated `meta_id` (both `storagedrawers:*` patches and vanilla
+/// enchanted/renamed `MCP1` patches) into `ms.table` so it survives JVM mirror eviction
+/// and can be persisted in `SDW1` v2.
+pub fn SdMetaStore.hydrate_from_host(mut ms: SdMetaStore, meta_id: u32) needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == 0xFFFF_FFFFu32 {
+        return
+    }
+    let rid: u32 = ms.resolve_id(meta_id)
+    if ms.table.contains(rid) {
+        return
+    }
+    let .Some(raw) = export_host_mcp1(meta_id) else { return }
+    if component.decode_patch(raw.view_of()).is_some() {
+        if !ms.table.insert_with_id(meta_id, raw.view_of()) {
+            if cdc_find_existing_by_bytes(ms, raw.view_of()) is .Some(existing) {
+                ms.aliases.insert(meta_id, existing)
+            }
+        }
+    }
+}
+
+/// Ensures `meta_id` is live on the JVM host (mirrors Blood-range IDs; re-interns
+/// cached JVM-range IDs via `component_merge` if the host evicted them).
+pub fn SdMetaStore.ensure_live_for_host(mut ms: SdMetaStore, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
+    if meta_id == 0u32 || meta_id == 0xFFFF_FFFFu32 { return 0u32 }
+    if meta_id >= component.BLOOD_META_ID_MIN {
+        let _ = ms.mirror_to_host(meta_id)
+        return meta_id
+    }
+    let rid: u32 = ms.resolve_id(meta_id)
+    if ms.table.contains(rid) {
+        return ms.sync_intern_for_host(rid)
+    }
+    meta_id
+}
+
+/// Synchronously interns an existing `ms` patch on the JVM host via
+/// `WorldWrite.component_merge(0, raw)` (required for `item_stack_click_set_result`
+/// and `on_craft_eval`). Falls back to `mirror_to_host` + `meta_id` in `SimHost`.
+pub fn SdMetaStore.sync_intern_for_host(mut ms: SdMetaStore, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
+    if meta_id == 0u32 { return 0u32 }
+    let rid: u32 = ms.resolve_id(meta_id)
+    let .Some((_h, raw)) = ms.table.lookup_owned(rid) else { return meta_id }
+    let live_id: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+    if live_id != 0u32 && live_id != 0xFFFF_FFFFu32 {
+        if live_id != rid && !ms.table.contains(live_id) {
+            if !ms.table.insert_with_id(live_id, raw.view_of()) {
+                ms.aliases.insert(live_id, rid)
+            }
+        }
+        return live_id
+    }
+    let _ = ms.mirror_to_host(rid)
+    rid
+}
+
+/// Mirrors one Blood-range `meta_id` to the JVM host as raw unwrapped canonical `MCP1`
+/// so `Mc264StackSerializer` stores non-`minecraft:*` entries (including `marrow:materials`)
+/// inside `CUSTOM_DATA["marrow:mcp1"]` while preserving `minecraft:max_stack_size`.
 pub fn SdMetaStore.mirror_to_host(ms: SdMetaStore, meta_id: u32) -> bool needs { marrow.WorldWrite } {
     if meta_id == 0u32 || meta_id < component.BLOOD_META_ID_MIN {
         return true
@@ -706,13 +861,10 @@ pub fn SdMetaStore.mirror_to_host(ms: SdMetaStore, meta_id: u32) -> bool needs {
     let .Some(raw) = ms.table.lookup_by_id(meta_id) else {
         return false
     }
-    let .Some(wrapped) = wrap_sd_mcp1_for_host(raw) else {
+    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
         return false
     }
-    if wrapped.len() == 0u64 || wrapped.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
-        return false
-    }
-    marrow.WorldWrite.component_intern(meta_id, wrapped.view_of())
+    marrow.WorldWrite.component_intern(meta_id, raw)
 }
 
 /// Re-mirrors all persisted Blood-range `meta_id`s to the JVM host on `on_world_load`.
@@ -730,6 +882,12 @@ pub fn SdMetaStore.mirror_all_to_host(ms: SdMetaStore) -> u32 needs { marrow.Wor
 /// Encodes `w` and `ms` into a CRC-32-protected `SDW1` binary save blob.
 /// Never encodes transient UI/screen state (prevents ghost screens on reload).
 pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
+    let empty: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    encode_world_save_ext(w, ms, empty)
+}
+
+/// Encodes `w`, `ms`, and exported external (JVM-range) vanilla `MCP1` patches into `SDW1` v2.
+pub fn encode_world_save_ext(w: SdWorld, ms: SdMetaStore, ext_metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     b.push_u32_le(SD_SAVE_MAGIC)
     b.push_u16_le(SD_SAVE_VERSION)
@@ -784,17 +942,25 @@ pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
         }
         fi += 1u64
     }
-    // 6. Key buttons
+    // 6. Key buttons (v2 includes attach_face and horiz_facing).
     b.push_u32_le(w.buttons.len().to_u32())
     let bi: u64 = 0u64
     while bi < w.buttons.len() {
         cdc_w_coord(mut b, w.buttons[bi].pos)
         b.push_u32_le(w.buttons[bi].block_idx)
         b.push_byte(w.buttons[bi].support_face)
+        b.push_byte(w.buttons[bi].attach_face)
+        b.push_byte(w.buttons[bi].horiz_facing)
         bi += 1u64
     }
-    // 7. Interned mod MCP1 entries
-    let mids: Vec<u32> = ms.table.iter_ids_sorted()
+    // 7. Interned mod MCP1 entries (only SD Blood-range IDs).
+    let all_mids: Vec<u32> = ms.table.iter_ids_sorted()
+    let mids: Vec<u32> = Vec.new<u32>()
+    let am: u64 = 0u64
+    while am < all_mids.len() {
+        if is_sd_meta_id(all_mids[am]) { mids.push(all_mids[am]) }
+        am += 1u64
+    }
     b.push_u32_le(ms.next_id)
     b.push_u32_le(mids.len().to_u32())
     let mi: u64 = 0u64
@@ -810,6 +976,15 @@ pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
         }
         mi += 1u64
     }
+    // 8. External (JVM-range) vanilla MCP1 entries (v2; 0 in pure encode_world_save).
+    b.push_u32_le(ext_metas.len().to_u32())
+    let ei: u64 = 0u64
+    while ei < ext_metas.len() {
+        b.push_u32_le(ext_metas[ei].0)
+        b.push_u32_le(ext_metas[ei].1.len().to_u32())
+        b.push_bytes(ext_metas[ei].1.view_of())
+        ei += 1u64
+    }
 
     let crc: u32 = crc32_ieee(b.view_of())
     b.push_u32_le(crc)
@@ -819,6 +994,14 @@ pub fn encode_world_save(w: SdWorld, ms: SdMetaStore) -> Vec<u8> {
 /// Decodes and validates an `SDW1` save blob. Fails closed (`.None`) on bad magic,
 /// unknown version, CRC mismatch, truncation, trailing bytes, or out-of-range fields.
 pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaStore)> {
+    match decode_world_save_ext(raw, cfg) {
+        .Some((w, ms, _ext)) => .Some((move w, move ms)),
+        .None => .None,
+    }
+}
+
+/// Decodes `SDW1` v1 or v2, also returning exported external vanilla `MCP1` entries for re-interning.
+pub fn decode_world_save_ext(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaStore, Vec<(u32, Vec<u8>)>)> {
     if raw.len() < 12u64 || raw.len() > SD_SAVE_MAX_BYTES {
         return .None
     }
@@ -832,7 +1015,7 @@ pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaSto
     let magic: u32 = cdc_r_u32(mut r, body)
     let ver: u16 = cdc_r_u16(mut r, body)
     let flags: u16 = cdc_r_u16(mut r, body)
-    if !r.ok || magic != SD_SAVE_MAGIC || ver != SD_SAVE_VERSION || flags != 0u16 {
+    if !r.ok || magic != SD_SAVE_MAGIC || (ver != 1u16 && ver != SD_SAVE_VERSION) || flags != 0u16 {
         return .None
     }
     let w: SdWorld = SdWorld.new()
@@ -917,9 +1100,11 @@ pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaSto
         let pos: BlockCoord = cdc_r_coord(mut r, body)
         let bidx: u32 = cdc_r_u32(mut r, body)
         let sf: u8 = cdc_r_u8(mut r, body)
-        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .KeyButton || sf >= 6u8 { r.ok = false }
+        let af: u8 = if ver >= 2u16 { cdc_r_u8(mut r, body) } else if sf == 0u8 { ATTACH_FLOOR } else if sf == 1u8 { ATTACH_CEILING } else { ATTACH_WALL }
+        let hf: u8 = if ver >= 2u16 { cdc_r_u8(mut r, body) } else if is_horiz_face(sf) { face_opposite(sf) } else { content.FACE_NORTH }
+        if bidx >= SD_BLOCK_COUNT || block_spec(bidx).kind != .KeyButton || sf >= 6u8 || af > 2u8 || !is_horiz_face(hf) { r.ok = false }
         if r.ok {
-            w.buttons.push(KeyButtonNode { pos: pos, block_idx: bidx, support_face: sf, powered: false, release_tick: 0u64 })
+            w.buttons.push(KeyButtonNode { pos: pos, block_idx: bidx, support_face: sf, attach_face: af, horiz_facing: hf, powered: false, release_tick: 0u64 })
         }
         bi += 1u32
     }
@@ -945,11 +1130,89 @@ pub fn decode_world_save(raw: [u8], cfg: SdConfig) -> Option<(SdWorld, SdMetaSto
         mi += 1u32
     }
 
+    let ext: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    if ver >= 2u16 {
+        let en: u32 = cdc_r_u32(mut r, body)
+        if !r.ok || en > SD_SAVE_MAX_NODES { return .None }
+        let ei: u32 = 0u32
+        while ei < en && r.ok {
+            let emid: u32 = cdc_r_u32(mut r, body)
+            let elen: u32 = cdc_r_u32(mut r, body)
+            if !r.ok || emid == 0u32 || elen.to_u64() > 65_536u64 || body.len() - r.pos < elen.to_u64() {
+                return .None
+            }
+            let cp: Vec<u8> = Vec.with_capacity<u8>(elen.to_u64())
+            let k: u64 = 0u64
+            while k < elen.to_u64() { cp.push(body[r.pos + k]); k += 1u64 }
+            r.pos += elen.to_u64()
+            if elen > 0u32 { ext.push((emid, move cp)) }
+            ei += 1u32
+        }
+    }
+
     if !r.ok || r.pos != body.len() {
         return .None
     }
     w.rebuild_indices()
-    .Some((move w, move ms))
+    .Some((move w, move ms, move ext))
+}
+
+priv fn cdc_remap_id(remap: Map<u32, u32>, mid: u32) -> u32 {
+    if mid == 0u32 { return 0u32 }
+    remap.lookup(mid) ?? mid
+}
+
+/// Remaps external (JVM-range) `meta_id`s across all blocks in `w` after re-interning on load.
+pub fn remap_world_meta_ids(mut w: SdWorld, remap: Map<u32, u32>) {
+    if remap.is_empty() { return }
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        let s: u64 = 0u64
+        while s < MAX_DRAWER_SLOTS {
+            w.drawers[di].slots[s].meta_id = cdc_remap_id(remap, w.drawers[di].slots[s].meta_id)
+            s += 1u64
+        }
+        w.drawers[di].comp.meta0 = cdc_remap_id(remap, w.drawers[di].comp.meta0)
+        let u: u64 = 0u64
+        while u < UPGRADE_SLOT_COUNT {
+            w.drawers[di].upgrades.slots[u].meta_id = cdc_remap_id(remap, w.drawers[di].upgrades.slots[u].meta_id)
+            u += 1u64
+        }
+        di += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < w.tables.len() {
+        let s: u64 = 0u64
+        while s < 4u64 {
+            w.tables[fi].inputs[s].meta_id = cdc_remap_id(remap, w.tables[fi].inputs[s].meta_id)
+            s += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+/// Encodes an S2C `FrameSync` packet (54 bytes).
+pub fn encode_s2c_frame_sync(pos: BlockCoord, frame: FrameData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(54u64)
+    b.push_byte(PKT_S2C_FRAME_SYNC)
+    cdc_w_coord(mut b, pos)
+    b.push_byte(if frame.is_empty() { 0u8 } else { 1u8 })
+    cdc_w_frame(mut b, frame)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an S2C `FrameSync` packet.
+@budget(max_heap_allocs: 0)
+pub fn decode_s2c_frame_sync(raw: [u8]) -> Option<(BlockCoord, FrameData)> {
+    if raw.len() != 54u64 || raw[0u64] != PKT_S2C_FRAME_SYNC {
+        return .None
+    }
+    let r: CdcReader = CdcReader { pos: 1u64, ok: true }
+    let pos: BlockCoord = cdc_r_coord(mut r, raw)
+    let has: bool = cdc_r_bool(mut r, raw)
+    let fd: FrameData = cdc_r_frame(mut r, raw)
+    if !r.ok { return .None }
+    .Some((pos, if has { fd } else { FrameData.empty() }))
 }
 
 /// Decoded client-to-server packet (never carries client-supplied item stacks or counts).

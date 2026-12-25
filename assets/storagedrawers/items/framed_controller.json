@@ -1,6 +1,12 @@
 {
   "model": {
-    "type": "minecraft:model",
-    "model": "storagedrawers:block/controller"
+    "type": "marrow:retextured",
+    "model": "storagedrawers:block/framed_controller",
+    "tint_slots": {
+      "side": 0,
+      "trim": 1,
+      "front": 2
+    },
+    "allow_translucent": true
   }
 }

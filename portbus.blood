@@ -1,35 +1,25 @@
 namespace storagedrawers
 
-// Cross-mod `PortBus` bridge for Storage Drawers.
+// Dynamic multi-slot `PortBus` (`.PortIo`, `PORT_FLAG_DYNAMIC`) and vanilla
+// hopper/dropper/hopper-minecart (`MarrowPortWorldlyContainer`) bridge for
+// Storage Drawers.
 //
-// 1. Live single-bucket `PortBus` bridge (current Marrow SDK `f2ab81b0`):
-//    Exposes plain `1x1` standard drawers (when NOT `void`, NOT `creative_vending`,
-//    NOT `missing`, NOT `suspended`, and NOT `lock_empty`-empty without prototype)
-//    with exact delta reconciliation and zero stranded items. Reconciles before
-//    any GUI open, player interaction, save, or block break.
-//
-// 2. Authoritative multi-slot `PortBus` handler API (`sd_port_query_slots`,
-//    `sd_port_insert`, `sd_port_extract`):
-//    Covers ALL drawers (`1x1`, `1x2`, `2x2`, `compacting_2`, `compacting_3` with
-//    a single shared `pooled_count` so cross-tier phantom dupes are impossible!),
-//    `controller`, and `controller_io`, ready to bind directly to `GAP-4`'s
-//    dynamic `HOOK_PORT_IO` and `MarrowBlock.getContainer` vanilla hopper bridge.
+// Every drawer (`1x1`, `1x2`, `2x2`, `compacting_2`, `compacting_3`), `controller`,
+// and `controller_io` (including all `framed_*` variants) registers a single
+// `FACE_NONE` `PORT_DOMAIN_ITEM` endpoint flagged with `marrow.PORT_FLAG_DYNAMIC`.
+// All queries, inserts, and extracts execute synchronously against the mod's
+// authoritative `SdWorld` (one `pooled_count` for compacting drawers, one BFS
+// network for controllers/IOs), so cross-tier phantom dupes are impossible and
+// `void`, `creative_vending`, `conversion`, `balance_fill`, locks, and `suspend`
+// all work identically for vanilla hoppers, droppers, and cross-mod `PortBus`.
 
-/// One tracked live single-bucket `PortBus` endpoint for a `1x1` standard drawer.
+/// One registered dynamic `PortBus` endpoint coordinate.
 @derive(Copy, Eq)
 pub struct SdPortEndpoint {
-    /// Drawer block coordinate.
+    /// Block coordinate.
     pub pos: BlockCoord
-    /// Last published `resource_hash`.
-    pub last_hash: u64
-    /// Last published `meta_id`.
-    pub last_meta: u32
-    /// Last published `amount`.
-    pub last_amount: i64
-    /// Last registered `capacity`.
-    pub last_cap: i64
-    /// Last registered `access` bitmask.
-    pub last_access: u8
+    /// Last registered `PORT_FLAG_*` mask.
+    pub flags: u32
 }
 
 /// View of one logical slot returned by `sd_port_query_slots`.
@@ -47,39 +37,6 @@ pub struct SdPortSlotView {
     pub filtered: bool
 }
 
-/// Returns `true` when `d` can be represented losslessly and without dupe on
-/// Marrow's current single-bucket `PortBus` (pending `GAP-4`).
-@budget(max_heap_allocs: 0)
-pub fn drawer_supports_single_bucket_port(d: DrawerNode) -> bool {
-    let sp: BlockSpec = block_spec(d.block_idx)
-    if sp.kind != .StandardDrawer || sp.slots != 1u8 {
-        return false
-    }
-    if d.slots[0u64].missing || d.attrs.suspended {
-        return false
-    }
-    // Void, vending, and conversion require synchronous handler semantics (`GAP-4`).
-    if d.upgrades.has_void || d.upgrades.has_vending || d.upgrades.has_conversion {
-        return false
-    }
-    // Locked-at-zero or lock_empty cannot enforce `PORT_FLAG_FILTERED` until
-    // `OP_WW_PORT_SET_FLAGS` lands (`GAP-4`), so avoid accepting wrong items.
-    let s: DrawerSlot = d.slots[0u64]
-    if s.count <= 0i64 && (d.attrs.lock_empty || (d.attrs.lock_populated && s.item_hash != 0u64)) {
-        return false
-    }
-    // Also skip personal-key-protected drawers from unauthenticated external pulls?
-    // Upstream allows automation on owned drawers unless suspended; keep consistent.
-    true
-}
-
-priv fn pb_query_self(pos: BlockCoord) -> marrow.PortView needs { marrow.WorldRead } {
-    // Querying from the neighbor at `pos + (0, 1, 0)` looking `DOWN` finds `pos`'s `FACE_NONE` endpoint.
-    marrow.WorldRead.port_query_neighbor(
-        pos.dim, pos.x, pos.y + 1i32, pos.z, content.FACE_DOWN, marrow.PORT_DOMAIN_ITEM,
-    )
-}
-
 priv fn pb_find_ep(eps: Vec<SdPortEndpoint>, pos: BlockCoord) -> Option<u64> {
     let i: u64 = 0u64
     while i < eps.len() {
@@ -89,85 +46,44 @@ priv fn pb_find_ep(eps: Vec<SdPortEndpoint>, pos: BlockCoord) -> Option<u64> {
     .None
 }
 
-/// Reconciles any external `PortBus` inserts/extracts that occurred since the last
-/// sync back into the authoritative `DrawerNode` at `pos`. Call before opening a
-/// GUI, applying a player interaction, saving, or breaking the block.
-pub fn portbus_reconcile_one(
+/// Registers (or updates flags on) a `PORT_FLAG_DYNAMIC` item endpoint at `pos`.
+pub fn portbus_register_dynamic(
     mut eps: Vec<SdPortEndpoint>,
-    mut w: SdWorld,
     pos: BlockCoord,
-    ids: IdCatalog,
-    ic: ItemCatalog,
-    cfg: SdConfig,
-) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    let .Some(ei) = pb_find_ep(eps, pos) else { return false }
-    let ep: SdPortEndpoint = eps[ei]
-    let .Some(di) = w.find_drawer(pos) else { return false }
-    let pv: marrow.PortView = pb_query_self(pos)
-    if !pv.present {
-        return false
-    }
-    let changed: bool = false
-    let d: DrawerNode = w.drawers[di]
-    if pv.resource_hash != ep.last_hash || pv.meta_id != ep.last_meta || pv.amount != ep.last_amount {
-        let s: DrawerSlot = d.slots[0u64]
-        if ep.last_amount > 0i64 && (pv.resource_hash == 0u64 || pv.amount <= 0i64) {
-            // External mod extracted everything we had published.
-            let delta_out: i64 = ep.last_amount
-            let _ = d.extract_slot(0u64, delta_out, false)
-            changed = true
-        } else if ep.last_hash == 0u64 && pv.resource_hash != 0u64 && pv.amount > 0i64 {
-            // External mod inserted into a previously empty 1x1 drawer.
-            let ms: u16 = ic.max_stack_of(ids, pv.resource_hash)
-            if is_item_storable(cfg, ids, pv.resource_hash, pv.meta_id, false) {
-                d.slots[0u64] = DrawerSlot {
-                    item_hash: pv.resource_hash,
-                    meta_id: pv.meta_id,
-                    max_stack: ms,
-                    count: pv.amount,
-                    missing: false,
-                }
-                changed = true
-            } else {
-                // Reject disallowed item by dropping it back into the world (zero void).
-                let _ = marrow.WorldWrite.drop_item(
-                    pos.dim,
-                    marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 1.1f64, z: pos.z.to_f64() + 0.5f64 },
-                    sd_make_drop_stack(pv.resource_hash, pv.meta_id, pv.amount),
-                )
-            }
-        } else if pv.resource_hash == ep.last_hash && pv.meta_id == ep.last_meta {
-            let delta: i64 = pv.amount - ep.last_amount
-            if delta > 0i64 {
-                let next: i64 = s.count + delta
-                d.slots[0u64].count = if next > SD_I32_MAX { SD_I32_MAX } else { next }
-                changed = true
-            } else if delta < 0i64 {
-                let _ = d.extract_slot(0u64, -delta, false)
-                changed = true
+    extra_flags: u32,
+) needs { marrow.WorldWrite } {
+    let want_flags: u32 = marrow.PORT_FLAG_DYNAMIC | (extra_flags & (marrow.PORT_FLAG_FILTERED | marrow.PORT_FLAG_LOCKED))
+    if pb_find_ep(eps, pos) is .Some(ei) {
+        if eps[ei].flags != want_flags {
+            if marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, want_flags) {
+                eps[ei].flags = want_flags
             }
         }
-        if changed {
-            w.drawers[di] = d
-            w.revision += 1u64
-        }
-        eps[ei].last_hash = pv.resource_hash
-        eps[ei].last_meta = pv.meta_id
-        eps[ei].last_amount = pv.amount
+        return
     }
-    changed
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, SD_I32_MAX) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, want_flags)
+        eps.push(SdPortEndpoint { pos: pos, flags: want_flags })
+    }
 }
 
-/// Unregisters the live `PortBus` endpoint at `pos` (if any).
+/// Registers/updates the dynamic endpoint for a drawer (reflecting lock/suspend flags).
+pub fn portbus_publish_drawer(mut eps: Vec<SdPortEndpoint>, d: DrawerNode) needs { marrow.WorldWrite } {
+    let fl: u32 = (if d.attrs.lock_populated || d.attrs.lock_empty { marrow.PORT_FLAG_FILTERED } else { 0u32 })
+        | (if d.attrs.suspended { marrow.PORT_FLAG_LOCKED } else { 0u32 })
+    portbus_register_dynamic(mut eps, d.pos, fl)
+}
+
+/// Unregisters the dynamic `PortBus` endpoint at `pos` (if any).
 pub fn portbus_unregister_one(mut eps: Vec<SdPortEndpoint>, pos: BlockCoord) needs { marrow.WorldWrite } {
     let .Some(ei) = pb_find_ep(eps, pos) else { return }
     let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
     let last: u64 = eps.len() - 1u64
     if ei != last { eps[ei] = eps[last] }
-    let _ = try { eps.pop()? } catch { NotFound { .. } => SdPortEndpoint { pos: pos, last_hash: 0u64, last_meta: 0u32, last_amount: 0i64, last_cap: 0i64, last_access: 0u8 } }
+    let _ = try { eps.pop()? } catch { NotFound { .. } => SdPortEndpoint { pos: pos, flags: 0u32 } }
 }
 
-/// Unregisters all tracked live `PortBus` endpoints (called on `on_shutdown` / `on_world_load`).
+/// Unregisters all tracked `PortBus` endpoints (called on `on_shutdown` / `on_world_load`).
 pub fn portbus_unregister_all(mut eps: Vec<SdPortEndpoint>) needs { marrow.WorldWrite } {
     let i: u64 = 0u64
     while i < eps.len() {
@@ -178,73 +94,22 @@ pub fn portbus_unregister_all(mut eps: Vec<SdPortEndpoint>) needs { marrow.World
     eps.clear()
 }
 
-/// Publishes the authoritative state of a single `1x1` drawer at `pos` to `PortBus`
-/// (or unregisters it if it is no longer eligible for single-bucket `PortBus`).
-pub fn portbus_publish_one(
-    mut eps: Vec<SdPortEndpoint>,
-    d: DrawerNode,
-    cfg: SdConfig,
-) needs { marrow.WorldWrite } {
-    if !drawer_supports_single_bucket_port(d) {
-        portbus_unregister_one(mut eps, d.pos)
-        return
-    }
-    let s: DrawerSlot = d.slots[0u64]
-    let cap: i64 = d.slot_max_capacity(0u64, cfg)
-    let acc: u8 = marrow.PORT_ACCESS_BOTH
-    let h: u64 = if s.count > 0i64 { s.item_hash } else { 0u64 }
-    let m: u32 = if s.count > 0i64 { s.meta_id } else { 0u32 }
-    let amt: i64 = if s.count > 0i64 { s.count } else { 0i64 }
-    let p: BlockCoord = d.pos
-
-    match pb_find_ep(eps, p) {
-        .Some(ei) => {
-            let cur: SdPortEndpoint = eps[ei]
-            if cur.last_cap != cap || cur.last_access != acc {
-                let _ = marrow.WorldWrite.port_register(p.dim, p.x, p.y, p.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, acc, cap)
-            }
-            if cur.last_hash != h || cur.last_meta != m || cur.last_amount != amt || cur.last_cap != cap {
-                if marrow.WorldWrite.port_sync_state(p.dim, p.x, p.y, p.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h, m, amt) {
-                    eps[ei] = SdPortEndpoint { pos: p, last_hash: h, last_meta: m, last_amount: amt, last_cap: cap, last_access: acc }
-                }
-            }
-        }
-        .None => {
-            if marrow.WorldWrite.port_register(p.dim, p.x, p.y, p.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, acc, cap) {
-                let _ = marrow.WorldWrite.port_sync_state(p.dim, p.x, p.y, p.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h, m, amt)
-                eps.push(SdPortEndpoint { pos: p, last_hash: h, last_meta: m, last_amount: amt, last_cap: cap, last_access: acc })
-            }
-        }
-    }
-}
-
-/// Steps all live `1x1` `PortBus` endpoints once per server tick: reconciles
-/// external deltas first, then re-publishes current authoritative state.
-pub fn portbus_step_all(
-    mut eps: Vec<SdPortEndpoint>,
-    mut w: SdWorld,
-    ids: IdCatalog,
-    ic: ItemCatalog,
-    cfg: SdConfig,
-) needs { marrow.WorldRead, marrow.WorldWrite } {
-    // Remove stale endpoints for removed drawers.
-    let i: u64 = 0u64
-    while i < eps.len() {
-        let p: BlockCoord = eps[i].pos
-        if w.find_drawer(p).is_none() {
-            portbus_unregister_one(mut eps, p)
-        } else {
-            let _ = portbus_reconcile_one(mut eps, mut w, p, ids, ic, cfg)
-            i += 1u64
-        }
-    }
+/// Registers dynamic `PortBus` endpoints for every drawer, controller, and controller IO in `w`.
+pub fn portbus_register_all(mut eps: Vec<SdPortEndpoint>, w: SdWorld) needs { marrow.WorldWrite } {
     let di: u64 = 0u64
     while di < w.drawers.len() {
-        let d: DrawerNode = w.drawers[di]
-        if block_spec(d.block_idx).slots == 1u8 && !d.is_compacting() {
-            portbus_publish_one(mut eps, d, cfg)
-        }
+        portbus_publish_drawer(mut eps, w.drawers[di])
         di += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < w.controllers.len() {
+        portbus_register_dynamic(mut eps, w.controllers[ci].pos, 0u32)
+        ci += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < w.ios.len() {
+        portbus_register_dynamic(mut eps, w.ios[ii].pos, 0u32)
+        ii += 1u64
     }
 }
 
@@ -262,7 +127,7 @@ pub fn sd_make_drop_stack(item_hash: u64, meta_id: u32, amount: i64) -> resource
 }
 
 /// Authoritative multi-slot query for any drawer, compacting drawer, controller,
-/// or controller IO (ready for `GAP-4` `HOOK_PORT_IO`).
+/// or controller IO.
 pub fn sd_port_query_slots(mut w: SdWorld, pos: BlockCoord, cfg: SdConfig) -> Vec<SdPortSlotView> {
     let out: Vec<SdPortSlotView> = Vec.new<SdPortSlotView>()
     if w.find_drawer(pos) is .Some(di) {
@@ -310,7 +175,7 @@ pub fn sd_port_query_slots(mut w: SdWorld, pos: BlockCoord, cfg: SdConfig) -> Ve
 }
 
 /// Authoritative multi-slot insert for any drawer, compacting drawer, controller,
-/// or controller IO (ready for `GAP-4` `HOOK_PORT_IO`). Never dupes across tiers.
+/// or controller IO. Never dupes across compacting tiers.
 pub fn sd_port_insert(
     mut w: SdWorld,
     pos: BlockCoord,
@@ -332,6 +197,7 @@ pub fn sd_port_insert(
                 d.rebalance_local(stack.item_hash, stack.meta_id, cfg)
             }
             w.drawers[di] = d
+            w.mark_all_controllers_dirty()
             w.revision += 1u64
         }
         return r
@@ -346,9 +212,9 @@ pub fn sd_port_insert(
 }
 
 /// Authoritative multi-slot extract for any drawer, compacting drawer, controller,
-/// or controller IO (ready for `GAP-4` `HOOK_PORT_IO`). Compacting drawers deduct
-/// immediately from the single `pooled_count`, so extracting 1 block and 9 ingots
-/// in the same tick can never produce a phantom dupe.
+/// or controller IO. Compacting drawers deduct immediately from the single
+/// `pooled_count`, so extracting 1 block and 9 ingots in the same tick can never
+/// produce a phantom dupe.
 pub fn sd_port_extract(
     mut w: SdWorld,
     pos: BlockCoord,
@@ -388,4 +254,124 @@ pub fn sd_port_extract(
         return w.controller_extract(ci, item_hash, meta_id, max_amount, true, simulate, cfg)
     }
     SdStack.empty()
+}
+
+/// Handles one synchronous `.PortIo` (`EXT_HOOK_ID_PORT_IO`) request and sends
+/// the reply via `marrow.port_io_reply_slots` / `port_io_reply_amount`.
+/// Returns `true` if world state was mutated (caller marks save dirty & schedules
+/// blockstate/comparator sync on the server tick).
+pub fn handle_port_io_request(
+    req: marrow.PortIoRequest,
+    mut w: SdWorld,
+    meta: SdMetaStore,
+    cfg: SdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    comp_reg: CompTierRegistry,
+) -> bool needs { marrow.WorldWrite } {
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return false
+    }
+    let pos: BlockCoord = BlockCoord.new(req.dim, req.x, req.y, req.z)
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let all: Vec<SdPortSlotView> = sd_port_query_slots(mut w, pos, cfg)
+        let total: u64 = all.len()
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = if req.amount <= 0i64 {
+            0u64
+        } else if req.amount.to_u64() > marrow.PORT_IO_MAX_SLOTS {
+            marrow.PORT_IO_MAX_SLOTS
+        } else {
+            req.amount.to_u64()
+        }
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        if start < total && want > 0u64 {
+            let end: u64 = if total - start < want { total } else { start + want }
+            let i: u64 = start
+            while i < end {
+                let sv: SdPortSlotView = all[i]
+                page.push(marrow.PortSlotView {
+                    resource_hash: sv.item_hash,
+                    amount: sv.amount,
+                    capacity: sv.capacity,
+                    meta_id: sv.meta_id,
+                    flags: if sv.filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 },
+                })
+                i += 1u64
+            }
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let ms: u16 = ic.max_stack_of(ids, req.resource_hash)
+        let offer: SdStack = SdStack.new(req.resource_hash, req.meta_id, ms, req.amount)
+        let fm: bool = meta.is_filled_drawer(req.meta_id, cfg)
+        let r: InsertResult = if req.slot_start != marrow.PORT_IO_SLOT_ANY {
+            // Specific slot (e.g. hopper rollback): try exact slot on a drawer first, else any.
+            if w.find_drawer(pos) is .Some(di) {
+                let d: DrawerNode = w.drawers[di]
+                if d.attrs.suspended {
+                    InsertResult.zero()
+                } else {
+                    let sr: InsertResult = d.insert_slot(req.slot_start.to_u64(), offer, true, false, req.simulate, cfg, ids, ic, comp_reg, fm)
+                    if sr.accepted > 0i64 {
+                        if !req.simulate {
+                            w.drawers[di] = d
+                            w.mark_all_controllers_dirty()
+                            w.revision += 1u64
+                        }
+                        sr
+                    } else {
+                        sd_port_insert(mut w, pos, offer, req.simulate, cfg, ids, ic, comp_reg, fm)
+                    }
+                }
+            } else {
+                sd_port_insert(mut w, pos, offer, req.simulate, cfg, ids, ic, comp_reg, fm)
+            }
+        } else {
+            sd_port_insert(mut w, pos, offer, req.simulate, cfg, ids, ic, comp_reg, fm)
+        }
+        let _ = marrow.port_io_reply_amount(r.accepted)
+        return !req.simulate && r.accepted > 0i64
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let taken: SdStack = if req.slot_start != marrow.PORT_IO_SLOT_ANY {
+            if w.find_drawer(pos) is .Some(di) {
+                let d: DrawerNode = w.drawers[di]
+                let su: u64 = req.slot_start.to_u64()
+                let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(su)
+                if !d.attrs.suspended && ph == req.resource_hash && pm == req.meta_id {
+                    let st: SdStack = d.extract_slot(su, req.amount, req.simulate)
+                    if !req.simulate && !st.is_empty() {
+                        w.drawers[di] = d
+                        w.revision += 1u64
+                    }
+                    st
+                } else {
+                    sd_port_extract(mut w, pos, req.resource_hash, req.meta_id, req.amount, req.simulate, cfg)
+                }
+            } else {
+                sd_port_extract(mut w, pos, req.resource_hash, req.meta_id, req.amount, req.simulate, cfg)
+            }
+        } else {
+            sd_port_extract(mut w, pos, req.resource_hash, req.meta_id, req.amount, req.simulate, cfg)
+        }
+        if !req.simulate && !taken.is_empty() && taken.meta_id != 0u32 {
+            let _ = meta.mirror_to_host(taken.meta_id)
+        }
+        let _ = marrow.port_io_reply_amount(taken.count)
+        return !req.simulate && taken.count > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
 }

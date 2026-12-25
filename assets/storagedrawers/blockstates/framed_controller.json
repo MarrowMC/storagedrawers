@@ -1,8 +1,19 @@
 {
-    "variants": {
-        "facing=north": { "model": "storagedrawers:block/controller" },
-        "facing=south": { "model": "storagedrawers:block/controller", "y": 180 },
-        "facing=west": { "model": "storagedrawers:block/controller", "y": 270 },
-        "facing=east": { "model": "storagedrawers:block/controller", "y": 90 }
+  "variants": {
+    "facing=north": {
+      "model": "storagedrawers:block/framed_controller"
+    },
+    "facing=east": {
+      "model": "storagedrawers:block/framed_controller",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "storagedrawers:block/framed_controller",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "storagedrawers:block/framed_controller",
+      "y": 270
     }
+  }
 }

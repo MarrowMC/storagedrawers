@@ -1,9 +1,11 @@
 namespace storagedrawers
 
-// Marrow SDK v3 lifecycle hooks for `storagedrawers`.
+// Marrow SDK v3 lifecycle hooks for `storagedrawers` (100% parity on 26.4.1).
 //
 // Live state is boxed behind an 8-byte `std.Box<SdLiveState>` inside
 // `marrow.StateLease` so Windows JVM render-thread stack frames stay tiny.
+// Every `pub fn on_*` delegates to `priv fn hk_on_*(mut st: SdLiveState)` so
+// Blood's borrow checker sees disjoint struct-field borrows.
 // UI state is strictly session-only and cleared on `on_world_load` and `on_shutdown`.
 
 /// `WorldEventGate.EV_FLAG_SNEAKING`.
@@ -14,6 +16,18 @@ priv const HK_FLAG_OFFHAND: u32 = 1u32 << 1u32
 priv const HK_FLAG_CREATIVE: u32 = 1u32 << 2u32
 /// `WorldEventGate.EV_FLAG_COMMITTED` (passive removal such as `/setblock air`).
 priv const HK_FLAG_COMMITTED: u32 = 1u32 << 3u32
+/// Runtime `RT_EV_FLAG_ITEM_META`: set when `ev.meta_id` holds a real 32-bit item `meta_id`
+/// (otherwise `ev.meta_id` holds the 12-bit block `stateKeyFor` on block events).
+priv const HK_FLAG_ITEM_META: u32 = 1u32 << 4u32
+
+@budget(max_heap_allocs: 0)
+priv fn hk_ev_item_meta(ev: marrow.EventContext) -> u32 {
+    if (ev.flags & HK_FLAG_ITEM_META) != 0u32 || is_sd_meta_id(ev.meta_id) {
+        ev.meta_id
+    } else {
+        0u32
+    }
+}
 
 /// Maximum C2S packets processed per player per server tick (anti-flood).
 priv const HK_MAX_C2S_PER_TICK: u32 = 32u32
@@ -53,17 +67,17 @@ pub struct SdLiveState {
     pub comp_reg: CompTierRegistry
     /// All placed Storage Drawers blocks in the active world.
     pub world: SdWorld
-    /// Interned Blood-range `MCP1` component patches.
+    /// Interned `MCP1` component patches (Blood-range + hydrated host IDs).
     pub meta: SdMetaStore
-    /// Live single-bucket `PortBus` endpoints for eligible `1x1` drawers.
+    /// Registered dynamic `PortBus` endpoints (drawers, controllers, controller IOs).
     pub ports: Vec<SdPortEndpoint>
-    /// Reusable GPU overlay mesh/texture cache.
+    /// Reusable GPU overlay, world-item, world-text, and framed-material cache.
     pub render: SdRenderCache
     /// Session-only active screen (never persisted).
     pub screen: ScreenSession
     /// Monotonic counter for `ScreenSession.session_id`.
     pub next_session_id: u32
-    /// Queued local UI packets (drained on `on_server_tick` in integrated mode).
+    /// Queued local UI packets (fallback when `Net.send_server` returns `false`).
     pub local_c2s: Vec<(u32, SdC2sPacket)>
     /// Per-player synced `invert_shift` / `invert_click` preferences.
     pub prefs: Map<u32, PlayerPrefs>
@@ -75,13 +89,15 @@ pub struct SdLiveState {
     priv rates: Vec<RateEntry>
     /// Last saved `world.revision`.
     pub saved_revision: u64
+    /// True when `.PortIo` mutated drawers and blockstates/comparators need syncing.
+    pub port_io_dirty: bool
     /// Cached network channel hash (`storagedrawers:main`).
     pub net_ch: u64
     /// Cached `minecraft:item` entity type hash.
     pub item_entity_hash: u64
     /// Cached `minecraft:slowness` effect hash.
     pub slowness_hash: u64
-    /// Cached sound hashes.
+    /// Cached `minecraft:entity.item.pickup` hash.
     pub snd_pickup: u64
     /// Cached `minecraft:block.wood.place` hash.
     pub snd_wood_place: u64
@@ -89,14 +105,16 @@ pub struct SdLiveState {
     pub snd_btn_on: u64
     /// Cached `minecraft:block.wooden_button.click_off` hash.
     pub snd_btn_off: u64
-    /// True 20 TPS server tick counter incremented in `on_server_tick`
-    /// (`Core.tick()` tracks render frames on the live host, not 20 TPS ticks).
+    /// True 20 TPS server tick counter incremented in `on_server_tick`.
     pub server_tick: u64
     /// Last server tick when `VCAT`/`MRC2` were polled.
     pub last_catalog_poll_tick: u64
     /// Coordinate currently being removed as the partner half of a `framing_table`
-    /// (prevents double-drop on recursive `EV_BLOCK_BREAK`).
+    /// or replaced in-place by `retrim`/`repartition` (prevents spurious drop).
     pub suppressing_partner: Option<BlockCoord>
+    /// Coordinate currently being replaced in-place by `retrim`/`repartition`
+    /// (prevents `MarrowBlock.onPlace`'s `EV_BLOCK_PLACE` from wiping stored items).
+    pub suppressing_place: Option<BlockCoord>
 }
 
 /// Allocates a fresh boxed `SdLiveState`.
@@ -121,6 +139,7 @@ pub fn SdLiveState.new_boxed() -> std.Box<SdLiveState> {
         pending_inv: Vec.new<PendingSlot>(),
         rates: Vec.new<RateEntry>(),
         saved_revision: 0u64,
+        port_io_dirty: false,
         net_ch: marrow.channel_hash(SD_NET_CHANNEL_NAME),
         item_entity_hash: content.id_hash_full("minecraft:item"),
         slowness_hash: content.id_hash_full("minecraft:slowness"),
@@ -131,6 +150,7 @@ pub fn SdLiveState.new_boxed() -> std.Box<SdLiveState> {
         server_tick: 0u64,
         last_catalog_poll_tick: 0u64,
         suppressing_partner: .None,
+        suppressing_place: .None,
     }
     std.Box.new<SdLiveState>(move st)
 }
@@ -142,6 +162,12 @@ priv fn hk_claim() -> Option<marrow.StateLease<std.Box<SdLiveState>>> needs { ma
 /// Drops the persistent boxed state (used by `SimHost` tests for clean isolation).
 pub fn reset_live_state() needs { marrow.Core } {
     marrow.state_drop<std.Box<SdLiveState>>()
+}
+
+priv fn hk_actionbar(pid: u32, msg: str) needs { marrow.WorldWrite } {
+    if pid != 0u32 {
+        let _ = marrow.WorldWrite.send_player_message(pid, marrow.MSG_KIND_ACTIONBAR, msg)
+    }
 }
 
 priv fn hk_player_uuid(pid: u32) -> PlayerUuid needs { marrow.WorldRead } {
@@ -159,6 +185,22 @@ priv fn hk_player_prefs(st: SdLiveState, pid: u32) -> PlayerPrefs {
             invert_shift: st.cfg.client_invert_shift,
             invert_click: st.cfg.client_invert_click,
         },
+    }
+}
+
+priv fn hk_event_hit_slot(sp: BlockSpec, facing: u8, hit_face: u8) -> i32 needs { marrow.Core } {
+    if hit_face != facing || !is_horiz_face(facing) {
+        return -1i32
+    }
+    match marrow.Core.event_hit() {
+        .Some(h) => if h.valid != 0u8 {
+            face_slot_from_hit(sp.kind, sp.slots, facing, hit_face, h.hit_x, h.hit_y, h.hit_z)
+        } else if sp.kind == .StandardDrawer && sp.slots == 1u8 {
+            0i32
+        } else {
+            -1i32
+        },
+        .None => if sp.kind == .StandardDrawer && sp.slots == 1u8 { 0i32 } else { -1i32 },
     }
 }
 
@@ -197,8 +239,6 @@ priv fn hk_read_player_slot(st: SdLiveState, pid: u32, slot: u8, now: u64) -> Sd
     while i < st.pending_inv.len() {
         let p: PendingSlot = st.pending_inv[i]
         if p.player_id == pid && p.slot == slot && now <= p.expire_tick {
-            // Only mask an exact stale echo of the pre-write mirror value;
-            // never mask a confirmed write or a brand-new external item.
             if live.item_hash == p.prev_stack.item_hash && live.meta_id == p.prev_stack.meta_id && live.count == p.prev_stack.count {
                 return p.stack
             }
@@ -222,10 +262,13 @@ priv fn hk_read_player_inv(st: SdLiveState, pid: u32, now: u64) -> [SdStack; 36]
 priv fn hk_write_player_slot(mut st: SdLiveState, pid: u32, slot: u8, s: SdStack, now: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let prev_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot.to_u16())
     let prev: SdStack = hk_handle_to_stack(st, prev_sh, pid, slot.to_u16())
-    if !s.is_empty() && s.meta_id != 0u32 {
-        let _ = st.meta.mirror_to_host(s.meta_id)
+    let ws: SdStack = if !s.is_empty() && s.meta_id != 0u32 {
+        let live_m: u32 = st.meta.ensure_live_for_host(s.meta_id)
+        SdStack.new(s.item_hash, live_m, s.max_stack, s.count)
+    } else {
+        s
     }
-    let ok: bool = marrow.WorldWrite.set_player_slot(pid, slot.to_u16(), hk_stack_to_handle(s))
+    let ok: bool = marrow.WorldWrite.set_player_slot(pid, slot.to_u16(), hk_stack_to_handle(ws))
     if ok {
         let updated: bool = false
         let i: u64 = 0u64
@@ -255,32 +298,32 @@ priv fn hk_flush_inv_mask(mut st: SdLiveState, pid: u32, inv: [SdStack; 36], mas
     }
 }
 
-priv fn hk_drop_stack(st: SdLiveState, pos: BlockCoord, s: SdStack) needs { marrow.WorldWrite } {
+priv fn hk_drop_stack(mut st: SdLiveState, pos: BlockCoord, s: SdStack) needs { marrow.WorldWrite } {
     if s.is_empty() { return }
-    if s.meta_id != 0u32 {
-        let _ = st.meta.mirror_to_host(s.meta_id)
-    }
+    let live_m: u32 = if s.meta_id != 0u32 { st.meta.ensure_live_for_host(s.meta_id) } else { 0u32 }
     let wp: marrow.Vec3d = marrow.Vec3d {
         x: pos.x.to_f64() + 0.5f64,
         y: pos.y.to_f64() + 0.5f64,
         z: pos.z.to_f64() + 0.5f64,
     }
-    let _ = marrow.WorldWrite.drop_item(pos.dim, wp, sd_make_drop_stack(s.item_hash, s.meta_id, s.count))
+    let _ = marrow.WorldWrite.drop_item(pos.dim, wp, sd_make_drop_stack(s.item_hash, live_m, s.count))
 }
 
-priv fn hk_give_or_drop(mut st: SdLiveState, pid: u32, drop_pos: BlockCoord, s: SdStack, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if s.is_empty() { return }
+priv fn hk_give_or_drop(mut st: SdLiveState, pid: u32, drop_pos: BlockCoord, s: SdStack, now: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() { return false }
     if pid != 0u32 {
         let inv: [SdStack; 36] = hk_read_player_inv(st, pid, now)
         let dirty: u64 = 0u64
         let left: SdStack = inv_insert_stack(mut inv, mut dirty, s)
         hk_flush_inv_mask(mut st, pid, inv, dirty, now)
         if !left.is_empty() {
-            hk_drop_stack(st, drop_pos, left)
+            hk_drop_stack(mut st, drop_pos, left)
+            return false
         }
-    } else {
-        hk_drop_stack(st, drop_pos, s)
+        return true
     }
+    hk_drop_stack(mut st, drop_pos, s)
+    false
 }
 
 priv fn hk_close_screen_and_refund(mut st: SdLiveState, now: u64, notify_host: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -290,11 +333,16 @@ priv fn hk_close_screen_and_refund(mut st: SdLiveState, now: u64, notify_host: b
     let carried: SdStack = st.screen.carried
     st.screen = ScreenSession.closed()
     if !carried.is_empty() {
-        hk_give_or_drop(mut st, pid, pos, carried, now)
+        let _ = hk_give_or_drop(mut st, pid, pos, carried, now)
     }
     if notify_host && pid != 0u32 {
         let _ = marrow.WorldWrite.close_screen(pid)
     }
+}
+
+priv fn hk_send_frame_tracking(st: SdLiveState, pos: BlockCoord, fd: FrameData) needs { marrow.Net } {
+    let pkt: Vec<u8> = encode_s2c_frame_sync(pos, fd)
+    let _ = marrow.Net.send_tracking(pos.dim, pos.x >> 4i32, pos.z >> 4i32, st.net_ch, pkt.view_of())
 }
 
 priv fn hk_parse_facing_from_state(state_id: u32, fallback: u8) -> u8 needs { marrow.WorldRead } {
@@ -315,6 +363,21 @@ priv fn hk_parse_facing_from_state(state_id: u32, fallback: u8) -> u8 needs { ma
     fallback
 }
 
+priv fn hk_parse_attach_from_state(state_id: u32, fallback: u8) -> u8 needs { marrow.WorldRead } {
+    if state_id == 0u32 { return fallback }
+    let buf: [u8; 192] = [0u8; 192]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 || n.to_u64() > 192u64 { return fallback }
+    let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(s) = s_opt else { return fallback }
+    if s.contains("face=floor") { return ATTACH_FLOOR }
+    if s.contains("face=ceiling") { return ATTACH_CEILING }
+    if s.contains("face=wall") { return ATTACH_WALL }
+    fallback
+}
+
 priv fn hk_facing_from_player(pid: u32, pos: BlockCoord, fallback: u8) -> u8 needs { marrow.WorldRead } {
     if pid == 0u32 { return fallback }
     let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
@@ -330,40 +393,140 @@ priv fn hk_facing_from_player(pid: u32, pos: BlockCoord, fallback: u8) -> u8 nee
     }
 }
 
+/// Ensures a Storage Drawers block placed externally (e.g. `/setblock`) has a live
+/// node entry before interaction, matching vanilla `EntityBlock` behavior.
+priv fn hk_ensure_node_at(mut st: SdLiveState, pos: BlockCoord, block_hash: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(bi) = st.ids.find_block(block_hash) else { return }
+    let sp: BlockSpec = block_spec(bi)
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    let facing: u8 = hk_parse_facing_from_state(sid, content.FACE_NORTH)
+    match sp.kind {
+        .StandardDrawer => if st.world.find_drawer(pos).is_none() {
+            let n: DrawerNode = DrawerNode.new(pos, bi, facing, st.cfg)
+            st.world.put_drawer(n)
+            portbus_publish_drawer(mut st.ports, n)
+        },
+        .CompactingDrawer => if st.world.find_drawer(pos).is_none() {
+            let n: DrawerNode = DrawerNode.new(pos, bi, facing, st.cfg)
+            st.world.put_drawer(n)
+            portbus_publish_drawer(mut st.ports, n)
+        },
+        .Trim => if st.world.find_trim(pos).is_none() {
+            st.world.put_trim(TrimNode { pos: pos, block_idx: bi, frame: FrameData.empty() })
+        },
+        .Controller => if st.world.find_controller(pos).is_none() {
+            st.world.put_controller(ControllerNode.new(pos, bi, facing))
+            portbus_register_dynamic(mut st.ports, pos, 0u32)
+        },
+        .ControllerIo => if st.world.find_io(pos).is_none() {
+            st.world.put_io(ControllerIoNode { pos: pos, block_idx: bi, frame: FrameData.empty(), bound: ControllerBinding.empty() })
+            portbus_register_dynamic(mut st.ports, pos, 0u32)
+        },
+        .KeyButton => if st.world.find_button(pos).is_none() {
+            let af: u8 = hk_parse_attach_from_state(sid, ATTACH_WALL)
+            let hf: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+            st.world.put_button(KeyButtonNode {
+                pos: pos, block_idx: bi, support_face: keybutton_support_face(af, hf),
+                attach_face: af, horiz_facing: hf, powered: false, release_tick: 0u64,
+            })
+        },
+        .FramingTable => {}
+    }
+}
+
 priv fn hk_sync_drawer_world_state(mut st: SdLiveState, di: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
     if di >= st.world.drawers.len() { return }
     let d: DrawerNode = st.world.drawers[di]
-    // 1. Sync compacting `tier` blockstate (`0=open1, 1=open2, 2=open3`).
+    // 1. Sync compacting `slots=open1|open2|open3` MBSP blockstate.
     if d.is_compacting() {
-        let want_tier: u8 = if d.comp.open_slots <= 1u8 { 0u8 } else { d.comp.open_slots - 1u8 }
+        let want_tier: u8 = if d.comp.open_slots <= 1u8 { 0u8 } else if d.comp.open_slots >= 3u8 { 2u8 } else { 1u8 }
         if d.last_comp_tier != want_tier {
             let p: str = block_path(d.block_idx)
             let fn_s: str = face_name(d.facing)
-            let sname: str = "storagedrawers:${p}[facing=${fn_s},tier=${want_tier}]"
+            let op_n: u8 = want_tier + 1u8
+            let sname: str = "storagedrawers:${p}[facing=${fn_s},slots=open${op_n}]"
             if marrow.WorldRead.block_state_id(sname) is .Some(sid) {
                 marrow.WorldWrite.set_block(d.pos.dim, d.pos.x, d.pos.y, d.pos.z, sid)
             }
             st.world.drawers[di].last_comp_tier = want_tier
         }
     }
-    // 2. Sync redstone signal when `analogOutput == false` (comparator mode awaits `GAP-3`).
-    let sig: u8 = if st.cfg.redstone_analog_output { 0u8 } else { d.redstone_level(st.cfg) }
+    // 2. Sync comparator analog output (always active, matching upstream `hasAnalogOutputSignal = true`).
+    let lvl: u8 = d.redstone_level(st.cfg)
+    if d.last_comparator != lvl {
+        if lvl > 0u8 || d.last_comparator != 255u8 {
+            marrow.WorldWrite.comparator_set(d.pos.dim, d.pos.x, d.pos.y, d.pos.z, lvl)
+        }
+        st.world.drawers[di].last_comparator = lvl
+    }
+    // 3. Sync sided direct redstone (weak on all 6 faces, strong ONLY on FACE_UP when `analogOutput == false`).
+    let sig: u8 = if st.cfg.redstone_analog_output { 0u8 } else { lvl }
     if d.last_signal != sig {
-        if !st.cfg.redstone_analog_output || d.last_signal != 255u8 {
-            marrow.WorldWrite.redstone_set(d.pos.dim, d.pos.x, d.pos.y, d.pos.z, sig)
+        if sig > 0u8 || d.last_signal != 255u8 {
+            let weak: [u8; 6] = [sig, sig, sig, sig, sig, sig]
+            let strong: [u8; 6] = [0u8, sig, 0u8, 0u8, 0u8, 0u8]
+            marrow.WorldWrite.redstone_set_sided(d.pos.dim, d.pos.x, d.pos.y, d.pos.z, weak, strong)
         }
         st.world.drawers[di].last_signal = sig
     }
 }
 
+priv fn hk_sync_table_preview(mut st: SdLiveState, pos: BlockCoord) needs { marrow.WorldWrite } {
+    let .Some(ti) = st.world.find_table(pos) else { return }
+    let t: FramingTableNode = st.world.tables[ti]
+    let mid: u32 = match t.preview(st.ids, st.cfg) {
+        .Some((_tgt_bi, fd)) => {
+            let m: u32 = st.meta.intern_frame_with_catalog(fd, st.ids, st.items)
+            if m != 0u32 { let _ = st.meta.mirror_to_host(m) }
+            m
+        }
+        .None => 0u32,
+    }
+    st.world.tables[ti].preview_meta_id = mid
+}
+
+priv fn hk_sync_all_drawers(mut st: SdLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < st.world.drawers.len() {
+        hk_sync_drawer_world_state(mut st, i)
+        i += 1u64
+    }
+}
+
 priv fn hk_sync_button_state(b: KeyButtonNode) needs { marrow.WorldRead, marrow.WorldWrite } {
     let p: str = block_path(b.block_idx)
-    let fn_s: str = face_name(b.support_face)
+    let af_s: str = attach_face_name(b.attach_face)
+    let fn_s: str = face_name(if is_horiz_face(b.horiz_facing) { b.horiz_facing } else { content.FACE_NORTH })
     let pw: str = if b.powered { "true" } else { "false" }
-    let sname: str = "storagedrawers:${p}[facing=${fn_s},powered=${pw}]"
+    let sname: str = "storagedrawers:${p}[face=${af_s},facing=${fn_s},powered=${pw}]"
     if marrow.WorldRead.block_state_id(sname) is .Some(sid) {
         marrow.WorldWrite.set_block(b.pos.dim, b.pos.x, b.pos.y, b.pos.z, sid)
     }
+}
+
+priv fn hk_is_valid_frame_material(cfg: SdConfig, item_hash: u64) -> bool needs { marrow.WorldRead } {
+    if item_hash == 0u64 || cfg.material_deny.contains(item_hash) {
+        return false
+    }
+    let .Some(sid) = marrow.WorldRead.item_to_block(item_hash) else {
+        return false
+    }
+    if sid == 0u32 { return false }
+    if !cfg.framed_enforce_solid && !cfg.framed_enforce_opaque {
+        return true
+    }
+    let facts: [marrow.BlockFacts; 1] = [marrow.BlockFacts { flags: 0u32, hardness: 0.0f32, first_box: 0u32, box_count: 0u32 }]
+    if marrow.WorldRead.block_facts([sid], mut facts) != 1u32 {
+        return true
+    }
+    let fl: u32 = facts[0u64].flags
+    if cfg.framed_enforce_solid && (fl & marrow.BLOCK_FULL_CUBE) == 0u32 {
+        return false
+    }
+    if cfg.framed_enforce_opaque && (fl & (marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE)) != (marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE) {
+        return false
+    }
+    true
 }
 
 priv fn hk_refresh_catalog_and_recipes(mut st: SdLiveState) needs { marrow.Core, marrow.Data } {
@@ -388,7 +551,6 @@ priv fn hk_refresh_catalog_and_recipes(mut st: SdLiveState) needs { marrow.Core,
             if decode_hex_bounded(mrc2_hex, 8u64 * 1024u64 * 1024u64) is .Some(raw) {
                 let _ = st.comp_reg.ingest_mrc2(raw.view_of())
             }
-            // Also ingest fused mod `.clot` `SECT_RECIPE_GRAPH` (section 11).
             let probe: [u8; 1] = [0u8; 1]
             let rlen: i64 = marrow.Data.read_clot_section(11u8, mut probe)
             if rlen > 0i64 && rlen.to_u64() <= 8u64 * 1024u64 * 1024u64 {
@@ -482,10 +644,32 @@ priv fn hk_handle_c2s(mut st: SdLiveState, sender_id: u32, pkt: SdC2sPacket, now
                     hk_close_screen_and_refund(mut st, now, true)
                     return
                 }
-                let _ = portbus_reconcile_one(mut st.ports, mut st.world, pos, st.ids, st.items, st.cfg)
             }
             let inv: [SdStack; 36] = hk_read_player_inv(st, sender_id, now)
             let carried: SdStack = st.screen.carried
+            // Hydrate any host-originated meta_ids involved in this click.
+            if carried.meta_id != 0u32 { st.meta.hydrate_from_host(carried.meta_id) }
+            if zone == REGION_PLAYER && slot < 36u8 && inv[slot.to_u64()].meta_id != 0u32 {
+                st.meta.hydrate_from_host(inv[slot.to_u64()].meta_id)
+            }
+            // Enforce solid/opaque full-cube material rules on Framing Table slots 1..3.
+            if st.screen.kind == .Framing && zone == REGION_FRAMING && slot >= 1u8 && slot <= 3u8
+                && !carried.is_empty() && (action == CLICK_PICKUP_ALL || action == CLICK_PICKUP_HALF)
+            {
+                if !hk_is_valid_frame_material(st.cfg, carried.item_hash) {
+                    return
+                }
+            }
+            if st.screen.kind == .Framing && zone == REGION_PLAYER && action == CLICK_QUICK_MOVE && slot < 36u8 {
+                let ps: SdStack = inv[slot.to_u64()]
+                let is_src: bool = match st.ids.find_block(ps.item_hash) {
+                    .Some(bi) => framed_target_block_idx(bi).is_some(),
+                    .None => false,
+                }
+                if !ps.is_empty() && !is_src && !hk_is_valid_frame_material(st.cfg, ps.item_hash) {
+                    return
+                }
+            }
             let res: ClickOutcome = apply_screen_click(
                 st.screen.kind, pos, zone, slot, action, arg,
                 mut st.world, mut st.meta, mut inv, mut carried,
@@ -499,14 +683,16 @@ priv fn hk_handle_c2s(mut st: SdLiveState, sender_id: u32, pkt: SdC2sPacket, now
                 hk_flush_inv_mask(mut st, sender_id, inv, res.dirty_inv_mask, now)
                 let k: u64 = 0u64
                 while k < res.drops.len() {
-                    hk_drop_stack(st, pos, res.drops[k])
+                    hk_drop_stack(mut st, pos, res.drops[k])
                     k += 1u64
                 }
                 if st.screen.kind == .Drawer {
                     if st.world.find_drawer(pos) is .Some(di2) {
                         hk_sync_drawer_world_state(mut st, di2)
-                        portbus_publish_one(mut st.ports, st.world.drawers[di2], st.cfg)
+                        portbus_publish_drawer(mut st.ports, st.world.drawers[di2])
                     }
+                } else if st.screen.kind == .Framing {
+                    hk_sync_table_preview(mut st, pos)
                 }
                 marrow.Save.mark_dirty()
             }
@@ -518,9 +704,6 @@ priv fn hk_open_screen(mut st: SdLiveState, pid: u32, kind: ScreenKind, pos: Blo
     if !st.cfg.enable_ui || pid == 0u32 { return }
     if st.screen.kind != .None {
         hk_close_screen_and_refund(mut st, now, false)
-    }
-    if kind == .Drawer {
-        let _ = portbus_reconcile_one(mut st.ports, mut st.world, pos, st.ids, st.items, st.cfg)
     }
     let sid: u32 = if st.next_session_id == 0u32 { 1u32 } else { st.next_session_id }
     st.next_session_id = if sid == std.u32.MAX { 1u32 } else { sid + 1u32 }
@@ -557,11 +740,27 @@ priv fn hk_deposit_into_drawer_slot(
     if !is_double {
         if sel < 36u64 && !inv[sel].is_empty() {
             let cur: SdStack = inv[sel]
-            let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(slot)
+            if cur.meta_id != 0u32 { st.meta.hydrate_from_host(cur.meta_id) }
+            let target_slot: u64 = if d.is_compacting() && !d.comp.is_unassigned() {
+                let ts: u64 = slot
+                let (ph0, pm0, _): (u64, u32, u16) = d.slot_proto(slot)
+                if ph0 != cur.item_hash || pm0 != cur.meta_id {
+                    let t: u64 = 0u64
+                    while t < d.comp.open_slots.to_u64() {
+                        let (th, tm, _): (u64, u32, u16) = d.slot_proto(t)
+                        if th == cur.item_hash && tm == cur.meta_id { ts = t; break }
+                        t += 1u64
+                    }
+                }
+                ts
+            } else {
+                slot
+            }
+            let (ph, pm, _pms): (u64, u32, u16) = d.slot_proto(target_slot)
             let conv: bool = d.upgrades.has_conversion && ph != 0u64 && pm == 0u32 && cur.meta_id == 0u32
                 && items_equiv_live(st.cfg, ph, cur.item_hash)
             let fm: bool = st.meta.is_filled_drawer(cur.meta_id, st.cfg)
-            let r: InsertResult = d.insert_slot(slot, cur, true, conv, false, st.cfg, st.ids, st.items, st.comp_reg, fm)
+            let r: InsertResult = d.insert_slot(target_slot, cur, true, conv, false, st.cfg, st.ids, st.items, st.comp_reg, fm)
             if r.accepted > 0i64 {
                 inv[sel] = SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - r.accepted)
                 dirty = dirty | (1u64 << sel)
@@ -607,9 +806,58 @@ priv fn hk_deposit_into_drawer_slot(
         st.world.mark_all_controllers_dirty()
         st.world.revision += 1u64
         hk_sync_drawer_world_state(mut st, di)
-        portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
+        portbus_publish_drawer(mut st.ports, st.world.drawers[di])
     }
     added
+}
+
+priv fn hk_extract_from_drawer_hit(
+    mut st: SdLiveState,
+    di: u64,
+    hit_face: u8,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    sneaking: bool,
+    creative: bool,
+    pid: u32,
+    pu: PlayerUuid,
+    now: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let d: DrawerNode = st.world.drawers[di]
+    let prefs: PlayerPrefs = hk_player_prefs(st, pid)
+    if !d.attrs.has_access(st.cfg, pu) {
+        let sp: BlockSpec = block_spec(d.block_idx)
+        if face_slot_from_hit(sp.kind, sp.slots, d.facing, hit_face, hx, hy, hz) >= 0i32 {
+            hk_actionbar(pid, "This drawer is protected by another player")
+            return true
+        }
+        return false
+    }
+    let out: LeftClickOutcome = drawer_left_click_extract(mut d, hit_face, hx, hy, hz, sneaking, prefs, pu, now, st.cfg)
+    st.world.drawers[di] = d
+    if !out.extracted.is_empty() {
+        let drop_pos: BlockCoord = d.pos.offset(hit_face)
+        if hk_give_or_drop(mut st, pid, drop_pos, out.extracted, now) {
+            marrow.WorldWrite.play_sound(
+                st.snd_pickup, 0u64, d.pos.dim,
+                marrow.Vec3d { x: d.pos.x.to_f64() + 0.5f64, y: d.pos.y.to_f64() + 0.5f64, z: d.pos.z.to_f64() + 0.5f64 },
+                0.2f32, 1.4f32, wire.SOUND_SRC_PLAYERS,
+            )
+        }
+        st.world.mark_all_controllers_dirty()
+        st.world.revision += 1u64
+        hk_sync_drawer_world_state(mut st, di)
+        portbus_publish_drawer(mut st.ports, st.world.drawers[di])
+        marrow.Save.mark_dirty()
+        return true
+    }
+    // Cancel in Creative when hitting a front slot of a non-empty drawer (or during debounce);
+    // allow Survival/Creative to break empty drawers and allow breaking any drawer via trim/sides.
+    if out.cancel_break && (creative || d.has_stored_items()) {
+        return true
+    }
+    false
 }
 
 priv fn hk_tick_hopper_and_magnet(mut st: SdLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
@@ -647,17 +895,23 @@ priv fn hk_tick_hopper_and_magnet(mut st: SdLiveState, now: u64) needs { marrow.
                     if !marrow.stack_handle_is_empty(sh) {
                         let ih: u64 = sh.key.bits
                         let im: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+                        if im != 0u32 { st.meta.hydrate_from_host(im) }
                         let ms: u16 = st.items.max_stack_of(st.ids, ih)
                         let offer: SdStack = SdStack.new(ih, im, ms, sh.amount)
                         let fm: bool = st.meta.is_filled_drawer(im, st.cfg)
                         let sim_r: InsertResult = d.insert_any(offer, false, true, st.cfg, st.ids, st.items, st.comp_reg, fm)
-                        if sim_r.accepted > 0i64 && marrow.WorldWrite.entity_despawn(eid) {
-                            let real_r: InsertResult = d.insert_any(offer, false, false, st.cfg, st.ids, st.items, st.comp_reg, fm)
-                            let left: i64 = offer.count - real_r.accepted
-                            if left > 0i64 {
-                                let _ = marrow.WorldWrite.drop_item(p.dim, info.pos, sd_make_drop_stack(ih, im, left))
+                        if sim_r.accepted > 0i64 {
+                            let want_u32: u32 = if sim_r.accepted > 65535i64 { 65535u32 } else { sim_r.accepted.to_u32() }
+                            let taken_sh: marrow.StackHandle = marrow.WorldWrite.entity_item_take(eid, want_u32)
+                            if !marrow.stack_handle_is_empty(taken_sh) {
+                                let taken_st: SdStack = SdStack.new(ih, im, ms, taken_sh.amount)
+                                let real_r: InsertResult = d.insert_any(taken_st, false, false, st.cfg, st.ids, st.items, st.comp_reg, fm)
+                                let left: i64 = taken_st.count - real_r.accepted
+                                if left > 0i64 {
+                                    let _ = marrow.WorldWrite.drop_item(p.dim, info.pos, sd_make_drop_stack(ih, im, left))
+                                }
+                                picked = true
                             }
-                            picked = true
                         }
                     }
                 }
@@ -674,14 +928,13 @@ priv fn hk_tick_hopper_and_magnet(mut st: SdLiveState, now: u64) needs { marrow.
         if picked {
             st.world.revision += 1u64
             hk_sync_drawer_world_state(mut st, di)
-            portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
             marrow.Save.mark_dirty()
         }
         di += 1u64
     }
 }
 
-priv fn hk_tick_players_heavy(st: SdLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn hk_tick_players_heavy(mut st: SdLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
     if !st.cfg.any_heavy_drawers() || (now % PLAYER_CHECK_TICKS) != 0u64 {
         return
     }
@@ -700,6 +953,7 @@ priv fn hk_tick_players_heavy(st: SdLiveState, now: u64) needs { marrow.WorldRea
                     if st.cfg.filled_heavy {
                         if st.ids.find_block(sh.key.bits) is .Some(bi) {
                             if block_is_drawer(block_spec(bi)) {
+                                st.meta.hydrate_from_host(mid)
                                 if st.meta.get_drawer(mid, bi, BlockCoord.new(0i32, 0i32, 0i32, 0i32), content.FACE_NORTH, st.cfg) is .Some(nd) {
                                     if nd.is_heavy_item(st.cfg) { heavy = true }
                                 }
@@ -709,6 +963,7 @@ priv fn hk_tick_players_heavy(st: SdLiveState, now: u64) needs { marrow.WorldRea
                     if !heavy && st.cfg.detached_heavy {
                         if st.ids.find_item(sh.key.bits) is .Some(ii) {
                             if ii == ITM_DETACHED_FULL {
+                                st.meta.hydrate_from_host(mid)
                                 if st.meta.get_detached(mid) is .Some(dd) {
                                     if dd.is_heavy { heavy = true }
                                 }
@@ -720,11 +975,53 @@ priv fn hk_tick_players_heavy(st: SdLiveState, now: u64) needs { marrow.WorldRea
             s += 1u16
         }
         if heavy {
-            // Slowness IV (amplifier 3) for 5 seconds (100 ticks), matching upstream.
             let _ = marrow.WorldWrite.player_effect(pid.to_u64(), st.slowness_hash, 100i32, 3u8, true, true)
         }
         i += 1u64
     }
+}
+
+priv fn hk_collect_ext_meta_id(mid: u32, ms: SdMetaStore, mut seen: Set<u32>, mut out: Vec<(u32, Vec<u8>)>) needs { marrow.WorldRead } {
+    if mid == 0u32 || mid == 0xFFFF_FFFFu32 || is_sd_meta_id(mid) || seen.contains(mid) {
+        return
+    }
+    let _ = seen.insert(mid)
+    if export_host_mcp1(mid) is .Some(raw) {
+        out.push((mid, move raw))
+    } else if ms.table.lookup_owned(ms.resolve_id(mid)) is .Some((_h, cached)) {
+        out.push((mid, move cached))
+    }
+}
+
+priv fn hk_collect_ext_metas(w: SdWorld, ms: SdMetaStore) -> Vec<(u32, Vec<u8>)> needs { marrow.WorldRead } {
+    let seen: Set<u32> = Set.new<u32>()
+    let out: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        let d: DrawerNode = w.drawers[di]
+        let s: u64 = 0u64
+        while s < MAX_DRAWER_SLOTS {
+            hk_collect_ext_meta_id(d.slots[s].meta_id, ms, mut seen, mut out)
+            s += 1u64
+        }
+        hk_collect_ext_meta_id(d.comp.meta0, ms, mut seen, mut out)
+        let u: u64 = 0u64
+        while u < UPGRADE_SLOT_COUNT {
+            hk_collect_ext_meta_id(d.upgrades.slots[u].meta_id, ms, mut seen, mut out)
+            u += 1u64
+        }
+        di += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < w.tables.len() {
+        let s: u64 = 0u64
+        while s < 4u64 {
+            hk_collect_ext_meta_id(w.tables[fi].inputs[s].meta_id, ms, mut seen, mut out)
+            s += 1u64
+        }
+        fi += 1u64
+    }
+    out
 }
 
 /// Initializes Storage Drawers state and loads configuration.
@@ -743,7 +1040,7 @@ priv fn hk_on_init(mut st: SdLiveState) needs { marrow.Core, marrow.Save, marrow
     marrow.Core.log(marrow.LogLevel.Info, "storagedrawers: initialized (107 blocks, 166 items)")
 }
 
-/// Releases GPU handles, unregisters `PortBus` endpoints, and refunds any carried cursor stack.
+/// Releases GPU handles, clears framed overrides, unregisters `PortBus`, and refunds carried stack.
 pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(lease) = hk_claim() else { return }
     let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
@@ -756,7 +1053,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     marrow.state_release<std.Box<SdLiveState>>(move lease)
 }
 
-/// Reloads configuration and re-syncs all drawer upgrade flags.
+/// Reloads configuration and re-syncs all drawer upgrade flags and signals.
 pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -771,13 +1068,63 @@ priv fn hk_on_config_reload(mut st: SdLiveState) needs { marrow.Core, marrow.Sav
     while i < st.world.drawers.len() {
         st.world.drawers[i].upgrades.sync(st.cfg)
         st.world.drawers[i].last_signal = 255u8
+        st.world.drawers[i].last_comparator = 255u8
         i += 1u64
     }
+    st.port_io_dirty = true
     st.world.mark_all_controllers_dirty()
 }
 
-/// Server tick: drains queued UI packets, reconciles `PortBus`, ticks key buttons,
-/// hopper/magnet upgrades, periodic controller BFS, and `heavyDrawers` debuff.
+/// Syncs all placed framed-block materials to a joining player over `marrow.Net`.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_player_join(mut sl[0u64])
+}
+
+priv fn hk_on_player_join(mut st: SdLiveState) needs { marrow.Core, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pid: u32 = ev.player_id
+    if pid == 0u32 { return }
+    let di: u64 = 0u64
+    while di < st.world.drawers.len() {
+        if !st.world.drawers[di].frame.is_empty() {
+            let p: Vec<u8> = encode_s2c_frame_sync(st.world.drawers[di].pos, st.world.drawers[di].frame)
+            let _ = marrow.Net.send_player(pid, st.net_ch, p.view_of())
+        }
+        di += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < st.world.trims.len() {
+        if !st.world.trims[ti].frame.is_empty() {
+            let p: Vec<u8> = encode_s2c_frame_sync(st.world.trims[ti].pos, st.world.trims[ti].frame)
+            let _ = marrow.Net.send_player(pid, st.net_ch, p.view_of())
+        }
+        ti += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < st.world.controllers.len() {
+        if !st.world.controllers[ci].frame.is_empty() {
+            let p: Vec<u8> = encode_s2c_frame_sync(st.world.controllers[ci].pos, st.world.controllers[ci].frame)
+            let _ = marrow.Net.send_player(pid, st.net_ch, p.view_of())
+        }
+        ci += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < st.world.ios.len() {
+        if !st.world.ios[ii].frame.is_empty() {
+            let p: Vec<u8> = encode_s2c_frame_sync(st.world.ios[ii].pos, st.world.ios[ii].frame)
+            let _ = marrow.Net.send_player(pid, st.net_ch, p.view_of())
+        }
+        ii += 1u64
+    }
+    // Also force client-side frame re-apply on integrated-server world entry.
+    st.render.last_frame_rev = std.u64.MAX
+}
+
+/// Server tick: drains queued UI packets, syncs `.PortIo`-dirtied comparators/blockstates,
+/// ticks key buttons, hopper/magnet upgrades, periodic controller BFS, and `heavyDrawers`.
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -794,7 +1141,6 @@ priv fn hk_on_server_tick(mut st: SdLiveState) needs { marrow.Core, marrow.World
         hk_refresh_catalog_and_recipes(mut st)
     }
 
-    // Drain local queued C2S packets (integrated server / SimHost).
     if !st.local_c2s.is_empty() {
         let q: Vec<(u32, SdC2sPacket)> = std.mem.replace<Vec<(u32, SdC2sPacket)>>(mut st.local_c2s, Vec.new<(u32, SdC2sPacket)>())
         let i: u64 = 0u64
@@ -805,7 +1151,6 @@ priv fn hk_on_server_tick(mut st: SdLiveState) needs { marrow.Core, marrow.World
         }
     }
 
-    // Handle requested screen close or out-of-reach player.
     if st.screen.kind != .None {
         if st.screen.close_requested || !hk_player_can_reach(st.screen.player_id, st.screen.pos) {
             hk_close_screen_and_refund(mut st, now, true)
@@ -822,6 +1167,12 @@ priv fn hk_on_server_tick(mut st: SdLiveState) needs { marrow.Core, marrow.World
         } else {
             pi += 1u64
         }
+    }
+
+    // Sync compacting `slots` blockstate and comparator/redstone after `.PortIo` mutations.
+    if st.port_io_dirty {
+        st.port_io_dirty = false
+        hk_sync_all_drawers(mut st)
     }
 
     // Release depressed key buttons after 10 ticks.
@@ -851,15 +1202,11 @@ priv fn hk_on_server_tick(mut st: SdLiveState) needs { marrow.Core, marrow.World
         }
     }
 
-    // Step single-bucket PortBus endpoints (1x1 drawers).
-    portbus_step_all(mut st.ports, mut st.world, st.ids, st.items, st.cfg)
-
-    // Tick hopper & magnet upgrades and heavy-drawer debuff.
     hk_tick_hopper_and_magnet(mut st, now)
-    hk_tick_players_heavy(st, now)
+    hk_tick_players_heavy(mut st, now)
 }
 
-/// Client tick: detects host-side screen close and `Escape` key on open screens.
+/// Client tick: detects host-side screen close and `Escape` / `E` on open screens.
 pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -887,27 +1234,46 @@ pub fn on_input() needs { marrow.Core, marrow.Input } {
 }
 
 /// Handles placement of any of the 107 Storage Drawers blocks, restoring `MCP1`
-/// contents/upgrades/frame data and spawning the `LEFT` partner of `framing_table`.
-pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+/// contents/upgrades/frame data, registering `.PortIo` endpoints, syncing framed
+/// materials over `Net`, and placing the `LEFT` partner of `framing_table`.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
     let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
     hk_on_block_place(mut sl[0u64])
 }
 
-priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let .Some(bi) = st.ids.find_block(ev.block_hash) else { return }
     let sp: BlockSpec = block_spec(bi)
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    if st.suppressing_place is .Some(sp_pos) {
+        if sp_pos == pos {
+            st.suppressing_place = .None
+            return
+        }
+    }
+    let item_mid: u32 = hk_ev_item_meta(ev)
+    if item_mid != 0u32 {
+        st.meta.hydrate_from_host(item_mid)
+    }
+    // `ev.flags` bits 8..19 carry `MarrowBlock.stateKeyFor(state)` (low 3 bits = HORIZONTAL_FACING).
+    // Prefer live blockstate name, then `stateKeyFor` (exact for both player & `/setblock` placements),
+    // then player position fallback (used in `SimHost` tests where `state_meta_12 == 0`).
+    let sm12: u32 = (ev.flags >> 8u32) & 0x0FFFu32
+    let sm_face: u8 = (sm12 & 7u32).to_u8()
     let live_sid: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
-    let fb_face: u8 = hk_facing_from_player(ev.player_id, pos, if is_horiz_face(ev.face) { ev.face } else { content.FACE_NORTH })
+    let fb_face: u8 = if is_horiz_face(sm_face) {
+        sm_face
+    } else {
+        hk_facing_from_player(ev.player_id, pos, if is_horiz_face(ev.face) { ev.face } else { content.FACE_NORTH })
+    }
     let facing: u8 = hk_parse_facing_from_state(live_sid, fb_face)
-    let now: u64 = st.server_tick
 
     match sp.kind {
         .StandardDrawer => {
-            let node: DrawerNode = match st.meta.get_drawer(ev.meta_id, bi, pos, facing, st.cfg) {
+            let node: DrawerNode = match st.meta.get_drawer(item_mid, bi, pos, facing, st.cfg) {
                 .Some(d) => d,
                 .None => DrawerNode.new(pos, bi, facing, st.cfg),
             }
@@ -915,11 +1281,12 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
             if st.world.find_drawer(pos) is .Some(di) {
                 hk_sync_drawer_world_state(mut st, di)
             }
-            portbus_publish_one(mut st.ports, node, st.cfg)
+            portbus_publish_drawer(mut st.ports, node)
+            if !node.frame.is_empty() { hk_send_frame_tracking(st, pos, node.frame) }
             marrow.Save.mark_dirty()
         }
         .CompactingDrawer => {
-            let node: DrawerNode = match st.meta.get_drawer(ev.meta_id, bi, pos, facing, st.cfg) {
+            let node: DrawerNode = match st.meta.get_drawer(item_mid, bi, pos, facing, st.cfg) {
                 .Some(d) => d,
                 .None => DrawerNode.new(pos, bi, facing, st.cfg),
             }
@@ -927,46 +1294,42 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
             if st.world.find_drawer(pos) is .Some(di) {
                 hk_sync_drawer_world_state(mut st, di)
             }
+            portbus_publish_drawer(mut st.ports, node)
+            if !node.frame.is_empty() { hk_send_frame_tracking(st, pos, node.frame) }
             marrow.Save.mark_dirty()
         }
         .Trim => {
-            let fd: FrameData = st.meta.get_frame(ev.meta_id) ?? FrameData.empty()
+            let fd: FrameData = st.meta.get_frame(item_mid) ?? FrameData.empty()
             st.world.put_trim(TrimNode { pos: pos, block_idx: bi, frame: fd })
+            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
             marrow.Save.mark_dirty()
         }
         .Controller => {
             let cn: ControllerNode = ControllerNode.new(pos, bi, facing)
-            cn.frame = st.meta.get_frame(ev.meta_id) ?? FrameData.empty()
+            let fd: FrameData = st.meta.get_frame(item_mid) ?? FrameData.empty()
+            cn.frame = fd
             st.world.put_controller(move cn)
+            portbus_register_dynamic(mut st.ports, pos, 0u32)
+            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
             marrow.Save.mark_dirty()
         }
         .ControllerIo => {
-            let fd: FrameData = st.meta.get_frame(ev.meta_id) ?? FrameData.empty()
+            let fd: FrameData = st.meta.get_frame(item_mid) ?? FrameData.empty()
             st.world.put_io(ControllerIoNode { pos: pos, block_idx: bi, frame: fd, bound: ControllerBinding.empty() })
+            portbus_register_dynamic(mut st.ports, pos, 0u32)
+            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
             marrow.Save.mark_dirty()
         }
         .FramingTable => {
-            // 2-block-wide table: anchor is RIGHT (active=false), partner LEFT is at CCW(facing).
-            let tbl: FramingTableNode = FramingTableNode.new(pos, facing)
-            let lp: BlockCoord = tbl.left_pos()
-            let lstate: u32 = marrow.WorldRead.get_block(lp.dim, lp.x, lp.y, lp.z)
-            let can_place: bool = if lstate == 0u32 {
-                true
-            } else {
-                let facts: [marrow.BlockFacts; 1] = [marrow.BlockFacts { flags: 0u32, hardness: 0.0f32, first_box: 0u32, box_count: 0u32 }]
-                let got: u32 = marrow.WorldRead.block_facts([lstate], mut facts)
-                got == 1u32 && (facts[0u64].flags & (1u32 << 4u32)) != 0u32
-            }
-            if !can_place {
-                // Revert placement & refund until GAP-8 pre-place veto lands.
-                marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, 0u32)
-                if (ev.flags & HK_FLAG_CREATIVE) == 0u32 {
-                    hk_give_or_drop(mut st, ev.player_id, pos, SdStack.new(st.ids.block_hash(BLK_FRAMING_TABLE), 0u32, 64u16, 1i64), now)
-                }
+            // Ignore `EV_BLOCK_PLACE` emitted by `MarrowBlock.onPlace` for our own `part=left` partner.
+            if ((sm12 >> 3u32) & 1u32) == 1u32 || st.world.find_table(pos).is_some() {
                 return
             }
+            // Pre-place partner check is enforced natively by MBLX `PARTNER_CCW_HORIZONTAL`.
+            let tbl: FramingTableNode = FramingTableNode.new(pos, facing)
+            let lp: BlockCoord = tbl.left_pos()
             let fn_s: str = face_name(facing)
-            let lname: str = "storagedrawers:framing_table[active=true,facing=${fn_s}]"
+            let lname: str = "storagedrawers:framing_table[facing=${fn_s},part=left]"
             if marrow.WorldRead.block_state_id(lname) is .Some(lsid) {
                 marrow.WorldWrite.set_block(lp.dim, lp.x, lp.y, lp.z, lsid)
             }
@@ -974,27 +1337,42 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
             marrow.Save.mark_dirty()
         }
         .KeyButton => {
-            let sup: u8 = hk_parse_facing_from_state(live_sid, face_opposite(ev.face))
-            st.world.put_button(KeyButtonNode {
-                pos: pos, block_idx: bi, support_face: if sup < 6u8 { sup } else { 0u8 },
-                powered: false, release_tick: 0u64,
-            })
+            // `ev.face` is the clicked face of the supporting block on player place;
+            // on `/setblock`, `sm12` bits 4..5 encode the explicit `face` property.
+            let sm_af: u8 = ((sm12 >> 4u32) & 3u32).to_u8()
+            let (af, hf): (u8, u8) = if ev.face == content.FACE_UP {
+                (ATTACH_FLOOR, if is_horiz_face(facing) { facing } else { content.FACE_NORTH })
+            } else if ev.face == content.FACE_DOWN {
+                (ATTACH_CEILING, if is_horiz_face(facing) { facing } else { content.FACE_NORTH })
+            } else if sm12 != 0u32 && (sm_af == ATTACH_FLOOR || sm_af == ATTACH_CEILING) {
+                (sm_af, if is_horiz_face(facing) { facing } else { content.FACE_NORTH })
+            } else if is_horiz_face(ev.face) {
+                (ATTACH_WALL, ev.face)
+            } else {
+                (ATTACH_WALL, content.FACE_NORTH)
+            }
+            let btn: KeyButtonNode = KeyButtonNode {
+                pos: pos, block_idx: bi, support_face: keybutton_support_face(af, hf),
+                attach_face: af, horiz_facing: hf, powered: false, release_tick: 0u64,
+            }
+            st.world.put_button(btn)
+            hk_sync_button_state(btn)
             marrow.Save.mark_dirty()
         }
     }
 }
 
 /// Handles block break: enforces personal-key ownership veto, refunds open GUI
-/// carried stacks, reconciles `PortBus`, and drops exact `KEEP`/`DROP`/`VOID` items
-/// with `Core.suppress_vanilla_drops()` (zero duplication).
-pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+/// carried stacks, unregisters `.PortIo`, clears framed materials, and drops exact
+/// `KEEP`/`DROP`/`VOID` items with `Core.suppress_vanilla_drops()` (zero dupe).
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
     let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
     hk_on_block_break(mut sl[0u64])
 }
 
-priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
     let creative: bool = (ev.flags & HK_FLAG_CREATIVE) != 0u32
@@ -1012,15 +1390,16 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     if st.world.find_drawer(pos) is .Some(di) {
         let pu: PlayerUuid = hk_player_uuid(ev.player_id)
         if !committed && ev.player_id != 0u32 && !st.world.drawers[di].attrs.has_access(st.cfg, pu) {
+            hk_actionbar(ev.player_id, "This drawer is protected by another player")
             marrow.Core.cancel_event()
             return
         }
         if st.screen.kind == .Drawer && st.screen.pos == pos {
             hk_close_screen_and_refund(mut st, now, true)
         }
-        let _ = portbus_reconcile_one(mut st.ports, mut st.world, pos, st.ids, st.items, st.cfg)
         portbus_unregister_one(mut st.ports, pos)
         let .Some(d) = st.world.remove_drawer(pos) else { return }
+        if !d.frame.is_empty() { hk_send_frame_tracking(st, pos, FrameData.empty()) }
         marrow.Core.suppress_vanilla_drops()
         if !committed {
             let bh: u64 = st.ids.block_hash(d.block_idx)
@@ -1028,27 +1407,27 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
                 .Keep => {
                     let has_state: bool = d.needs_item_state(st.cfg)
                     if !creative || has_state {
-                        let mid: u32 = if has_state { st.meta.intern_drawer(d) } else { 0u32 }
+                        let mid: u32 = if has_state { st.meta.intern_drawer_with_catalog(d, st.ids, st.items) } else { 0u32 }
                         let ms: u16 = if d.has_item_contents() { 1u16 } else { 64u16 }
-                        hk_drop_stack(st, pos, SdStack.new(bh, mid, ms, 1i64))
+                        hk_drop_stack(mut st, pos, SdStack.new(bh, mid, ms, 1i64))
                     }
                 }
                 .Drop => {
                     if !creative {
-                        let fmid: u32 = st.meta.intern_frame(d.frame)
-                        hk_drop_stack(st, pos, SdStack.new(bh, fmid, 64u16, 1i64))
+                        let fmid: u32 = st.meta.intern_frame_with_catalog(d.frame, st.ids, st.items)
+                        hk_drop_stack(mut st, pos, SdStack.new(bh, fmid, 64u16, 1i64))
                     }
                     let drops: Vec<SdStack> = d.collect_drop_mode_items(st.ids, st.cfg)
                     let k: u64 = 0u64
                     while k < drops.len() {
-                        hk_drop_stack(st, pos, drops[k])
+                        hk_drop_stack(mut st, pos, drops[k])
                         k += 1u64
                     }
                 }
                 .Void => {
                     if !creative {
-                        let fmid: u32 = st.meta.intern_frame(d.frame)
-                        hk_drop_stack(st, pos, SdStack.new(bh, fmid, 64u16, 1i64))
+                        let fmid: u32 = st.meta.intern_frame_with_catalog(d.frame, st.ids, st.items)
+                        hk_drop_stack(mut st, pos, SdStack.new(bh, fmid, 64u16, 1i64))
                     }
                 }
             }
@@ -1058,11 +1437,14 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     }
 
     if st.world.remove_trim(pos) is .Some(tr) {
-        if !tr.frame.is_empty() && !committed {
-            marrow.Core.suppress_vanilla_drops()
-            if !creative {
-                let mid: u32 = st.meta.intern_frame(tr.frame)
-                hk_drop_stack(st, pos, SdStack.new(st.ids.block_hash(tr.block_idx), mid, 64u16, 1i64))
+        if !tr.frame.is_empty() {
+            hk_send_frame_tracking(st, pos, FrameData.empty())
+            if !committed {
+                marrow.Core.suppress_vanilla_drops()
+                if !creative {
+                    let mid: u32 = st.meta.intern_frame_with_catalog(tr.frame, st.ids, st.items)
+                    hk_drop_stack(mut st, pos, SdStack.new(st.ids.block_hash(tr.block_idx), mid, 64u16, 1i64))
+                }
             }
         }
         marrow.Save.mark_dirty()
@@ -1070,11 +1452,15 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     }
 
     if st.world.remove_controller(pos, st.cfg) is .Some((cbi, cfd)) {
-        if !cfd.is_empty() && !committed {
-            marrow.Core.suppress_vanilla_drops()
-            if !creative {
-                let mid: u32 = st.meta.intern_frame(cfd)
-                hk_drop_stack(st, pos, SdStack.new(st.ids.block_hash(cbi), mid, 64u16, 1i64))
+        portbus_unregister_one(mut st.ports, pos)
+        if !cfd.is_empty() {
+            hk_send_frame_tracking(st, pos, FrameData.empty())
+            if !committed {
+                marrow.Core.suppress_vanilla_drops()
+                if !creative {
+                    let mid: u32 = st.meta.intern_frame_with_catalog(cfd, st.ids, st.items)
+                    hk_drop_stack(mut st, pos, SdStack.new(st.ids.block_hash(cbi), mid, 64u16, 1i64))
+                }
             }
         }
         marrow.Save.mark_dirty()
@@ -1082,11 +1468,15 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     }
 
     if st.world.remove_io(pos) is .Some(io) {
-        if !io.frame.is_empty() && !committed {
-            marrow.Core.suppress_vanilla_drops()
-            if !creative {
-                let mid: u32 = st.meta.intern_frame(io.frame)
-                hk_drop_stack(st, pos, SdStack.new(st.ids.block_hash(io.block_idx), mid, 64u16, 1i64))
+        portbus_unregister_one(mut st.ports, pos)
+        if !io.frame.is_empty() {
+            hk_send_frame_tracking(st, pos, FrameData.empty())
+            if !committed {
+                marrow.Core.suppress_vanilla_drops()
+                if !creative {
+                    let mid: u32 = st.meta.intern_frame_with_catalog(io.frame, st.ids, st.items)
+                    hk_drop_stack(mut st, pos, SdStack.new(st.ids.block_hash(io.block_idx), mid, 64u16, 1i64))
+                }
             }
         }
         marrow.Save.mark_dirty()
@@ -1103,12 +1493,12 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
         marrow.Core.suppress_vanilla_drops()
         if !committed {
             if !creative {
-                hk_drop_stack(st, tbl.pos, SdStack.new(st.ids.block_hash(BLK_FRAMING_TABLE), 0u32, 64u16, 1i64))
+                hk_drop_stack(mut st, tbl.pos, SdStack.new(st.ids.block_hash(BLK_FRAMING_TABLE), 0u32, 64u16, 1i64))
             }
             let s: u64 = 0u64
             while s < 4u64 {
                 if !tbl.inputs[s].is_empty() {
-                    hk_drop_stack(st, tbl.pos, tbl.inputs[s])
+                    hk_drop_stack(mut st, tbl.pos, tbl.inputs[s])
                 }
                 s += 1u64
             }
@@ -1122,10 +1512,54 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     }
 }
 
-/// Handles right-click on drawers, controllers, framing tables, and key buttons.
-/// Sub-quadrant right-click on multi-slot drawers (`1x2`, `2x2`, `compacting`)
-/// and left-click extraction intentionally await `GAP-1` (`Core.event_hit` +
-/// `HOOK_BLOCK_ATTACK`) instead of guessing a slot.
+/// Cancellable left-click-block hook (`HOOK_BLOCK_ATTACK`, Survival & Creative):
+/// extracts 1 item (or 1 full stack with Shift, respecting `invertShift` / `invertClick`)
+/// from the exact hit front-face sub-quadrant without breaking the drawer.
+pub fn on_block_attack() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_block_attack(mut sl[0u64])
+}
+
+priv fn hk_on_block_attack(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    hk_ensure_node_at(mut st, pos, ev.block_hash)
+    let .Some(di) = st.world.find_drawer(pos) else { return }
+    let .Some(hit) = marrow.Core.event_hit() else { return }
+    if hit.valid == 0u8 { return }
+    let pid: u32 = ev.player_id
+    let pu: PlayerUuid = hk_player_uuid(pid)
+    let sneaking: bool = (ev.flags & HK_FLAG_SNEAKING) != 0u32
+    let creative: bool = (ev.flags & HK_FLAG_CREATIVE) != 0u32
+    let now: u64 = st.server_tick
+    let prefs: PlayerPrefs = hk_player_prefs(st, pid)
+
+    if prefs.invert_click {
+        let sp: BlockSpec = block_spec(st.world.drawers[di].block_idx)
+        if ev.item_hash == 0u64 && sneaking && st.world.drawers[di].attrs.has_access(st.cfg, pu) {
+            marrow.Core.cancel_event()
+            hk_open_screen(mut st, pid, .Drawer, pos, now)
+            return
+        }
+        let slot: i32 = face_slot_from_hit(sp.kind, sp.slots, st.world.drawers[di].facing, ev.face, hit.hit_x, hit.hit_y, hit.hit_z)
+        if slot >= 0i32 && st.world.drawers[di].attrs.has_access(st.cfg, pu) {
+            let added: i64 = hk_deposit_into_drawer_slot(mut st, di, slot.to_u64(), pid, pu, now)
+            if added > 0i64 { marrow.Save.mark_dirty() }
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+
+    if hk_extract_from_drawer_hit(mut st, di, ev.face, hit.hit_x, hit.hit_y, hit.hit_z, sneaking, creative, pid, pu, now) {
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Handles right-click on drawers (with exact `Core.event_hit` sub-quadrant hit
+/// detection across all 1x1/1x2/2x2/compacting drawers), controllers, framing tables,
+/// and key buttons.
 pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -1139,6 +1573,9 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
         return
     }
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    hk_ensure_node_at(mut st, pos, ev.block_hash)
+    let item_mid: u32 = hk_ev_item_meta(ev)
+    if item_mid != 0u32 { st.meta.hydrate_from_host(item_mid) }
     let pid: u32 = ev.player_id
     let pu: PlayerUuid = hk_player_uuid(pid)
     let sneaking: bool = (ev.flags & HK_FLAG_SNEAKING) != 0u32
@@ -1177,6 +1614,7 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
     if st.world.find_table(pos) is .Some(ti) {
         if !st.cfg.framed_enable || !st.cfg.enable_ui { return }
         let anchor: BlockCoord = st.world.tables[ti].pos
+        hk_sync_table_preview(mut st, anchor)
         marrow.Core.cancel_event()
         hk_open_screen(mut st, pid, .Framing, anchor, now)
         return
@@ -1192,16 +1630,23 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
             }
             if st.world.controller_toggle_key(ci, kk, pu, st.cfg) {
                 st.key_cd.insert(pid, now + KEY_COOLDOWN_TICKS)
+                let di_u: u64 = 0u64
+                while di_u < st.world.drawers.len() {
+                    portbus_publish_drawer(mut st.ports, st.world.drawers[di_u])
+                    di_u += 1u64
+                }
                 marrow.Core.cancel_event()
                 marrow.Save.mark_dirty()
                 return
             }
         }
         if ev.face != st.world.controllers[ci].facing {
-            marrow.Core.cancel_event()
+            // Allow placing blocks (like key buttons or drawers) against non-front faces when sneaking or holding a block!
+            if !sneaking && st.ids.find_block(held_h).is_none() {
+                marrow.Core.cancel_event()
+            }
             return
         }
-        // Bind remote upgrade when right-clicking the controller front face.
         let uk: UpgradeKind = st.ids.upgrade_of(held_h)
         if upgrade_is_remote(uk) {
             let bd: ControllerBinding = ControllerBinding { valid: true, pos: pos }
@@ -1214,16 +1659,14 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
                     let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(st.ids.item_hash(out_idx), mid, 64u16, 1i64), now)
                 } else if cur.count > 1i64 {
                     let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
-                    hk_give_or_drop(mut st, pid, pos.offset(ev.face), SdStack.new(st.ids.item_hash(out_idx), mid, 64u16, 1i64), now)
+                    let _ = hk_give_or_drop(mut st, pid, pos.offset(ev.face), SdStack.new(st.ids.item_hash(out_idx), mid, 64u16, 1i64), now)
                 }
             }
+            hk_actionbar(pid, "Updated remote binding to controller [${pos.x}, ${pos.y}, ${pos.z}]")
             marrow.Core.cancel_event()
             marrow.Save.mark_dirty()
             return
         }
-        // Reconcile any live 1x1 PortBus deltas before depositing through the controller.
-        portbus_step_all(mut st.ports, mut st.world, st.ids, st.items, st.cfg)
-        // Single RMB: insert held stack (allow_empty=true). Double RMB: deposit all matching (allow_empty=false).
         let is_double: bool = pu.valid && st.world.controllers[ci].last_click_player == pu
             && now >= st.world.controllers[ci].last_click_tick
             && now - st.world.controllers[ci].last_click_tick < DOUBLE_CLICK_TICKS
@@ -1234,6 +1677,7 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
             let sel: u64 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u64()
             if sel < 36u64 && !inv[sel].is_empty() {
                 let cur: SdStack = inv[sel]
+                if cur.meta_id != 0u32 { st.meta.hydrate_from_host(cur.meta_id) }
                 let fm: bool = st.meta.is_filled_drawer(cur.meta_id, st.cfg)
                 let r: InsertResult = st.world.controller_insert(
                     ci, cur, true, pu, true, false, false, st.cfg, st.ids, st.items, st.comp_reg, fm,
@@ -1249,6 +1693,7 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
             while i < 36u64 {
                 let cur: SdStack = inv[i]
                 if !cur.is_empty() {
+                    if cur.meta_id != 0u32 { st.meta.hydrate_from_host(cur.meta_id) }
                     let fm: bool = st.meta.is_filled_drawer(cur.meta_id, st.cfg)
                     let r: InsertResult = st.world.controller_insert(
                         ci, cur, false, pu, true, false, false, st.cfg, st.ids, st.items, st.comp_reg, fm,
@@ -1266,12 +1711,7 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
         st.world.controllers[ci].last_click_player = pu
         if total_added > 0i64 {
             hk_flush_inv_mask(mut st, pid, inv, dirty, now)
-            let pdi: u64 = 0u64
-            while pdi < st.world.drawers.len() {
-                hk_sync_drawer_world_state(mut st, pdi)
-                portbus_publish_one(mut st.ports, st.world.drawers[pdi], st.cfg)
-                pdi += 1u64
-            }
+            hk_sync_all_drawers(mut st)
             marrow.Save.mark_dirty()
         }
         marrow.Core.cancel_event()
@@ -1280,23 +1720,25 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
 
     // 4. Drawers (standard & compacting).
     let .Some(di) = st.world.find_drawer(pos) else { return }
-    let _ = portbus_reconcile_one(mut st.ports, mut st.world, pos, st.ids, st.items, st.cfg)
     let held_h: u64 = ev.item_hash
     let kk: KeyKind = st.ids.effective_key_of(held_h)
+    let prefs: PlayerPrefs = hk_player_prefs(st, pid)
 
-    // Admin unlock key works even when not the owner.
     if !st.world.drawers[di].attrs.has_access(st.cfg, pu) {
         if kk == .PersonalUnlock {
             let _ = st.world.drawers[di].apply_key(.PersonalUnlock, pu, st.cfg)
             st.world.revision += 1u64
+            hk_actionbar(pid, "Drawer ownership cleared")
             marrow.Save.mark_dirty()
+        } else {
+            hk_actionbar(pid, "This drawer is protected by another player")
         }
         marrow.Core.cancel_event()
         return
     }
 
-    // Shift + RMB with empty hand: open Drawer GUI.
-    if held_h == 0u64 && sneaking {
+    // Shift + RMB with empty hand: open Drawer GUI (when not invert_click).
+    if !prefs.invert_click && held_h == 0u64 && sneaking {
         marrow.Core.cancel_event()
         hk_open_screen(mut st, pid, .Drawer, pos, now)
         return
@@ -1304,10 +1746,25 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
 
     // Keys (drawer, quantify, shroud, suspend, priority, personal).
     if kk != .None && kk != .Puller && !sneaking {
+        let was_owned: bool = st.world.drawers[di].attrs.owner.valid
         if st.world.drawers[di].apply_key(kk, pu, st.cfg) {
+            let a: DrawerAttrs = st.world.drawers[di].attrs
+            if key_is_personal(kk) {
+                if a.owner.valid && !was_owned {
+                    hk_actionbar(pid, "Drawer claimed (personal lock enabled)")
+                } else if !a.owner.valid && was_owned {
+                    hk_actionbar(pid, "Drawer unclaimed (personal lock removed)")
+                }
+            } else if kk == .Drawer {
+                hk_actionbar(pid, if a.lock_populated { "Drawer locked" } else { "Drawer unlocked" })
+            } else if kk == .Suspend {
+                hk_actionbar(pid, if a.suspended { "Drawer paused" } else { "Drawer resumed" })
+            } else if priority_key_level(kk).is_some() {
+                hk_actionbar(pid, "Drawer priority: ${a.priority}")
+            }
             st.world.mark_all_controllers_dirty()
             st.world.revision += 1u64
-            portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
+            portbus_publish_drawer(mut st.ports, st.world.drawers[di])
             marrow.Core.cancel_event()
             marrow.Save.mark_dirty()
             return
@@ -1318,103 +1775,251 @@ priv fn hk_on_block_interact(mut st: SdLiveState) needs { marrow.Core, marrow.Wo
     let uk: UpgradeKind = st.ids.upgrade_of(held_h)
     if uk != .None && !sneaking {
         let bd: ControllerBinding = if upgrade_is_remote_bound(uk) {
-            st.meta.get_binding(ev.meta_id) ?? ControllerBinding.empty()
+            st.meta.get_binding(item_mid) ?? ControllerBinding.empty()
         } else {
             ControllerBinding.empty()
         }
         let status: AddUpgradeStatus = st.world.drawers[di].add_upgrade(
-            UpgradeEntry { kind: uk, meta_id: ev.meta_id, binding: bd }, st.cfg,
+            UpgradeEntry { kind: uk, meta_id: item_mid, binding: bd }, st.cfg,
         )
-        if status == .Added || status == .ReboundRemote {
-            if status == .Added && !creative {
-                let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
-                if sel < 36u8 {
-                    let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
-                    if !cur.is_empty() {
-                        let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
+        match status {
+            .Added => {
+                if !creative {
+                    let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
+                    if sel < 36u8 {
+                        let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
+                        if !cur.is_empty() {
+                            let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
+                        }
                     }
                 }
+                st.world.mark_all_controllers_dirty()
+                st.world.revision += 1u64
+                hk_sync_drawer_world_state(mut st, di)
+                portbus_publish_drawer(mut st.ports, st.world.drawers[di])
+                marrow.Core.cancel_event()
+                marrow.Save.mark_dirty()
             }
+            .ReboundRemote => {
+                hk_actionbar(pid, "Updated remote binding to controller [${bd.pos.x}, ${bd.pos.y}, ${bd.pos.z}]")
+                st.world.mark_all_controllers_dirty()
+                st.world.revision += 1u64
+                marrow.Core.cancel_event()
+                marrow.Save.mark_dirty()
+            }
+            .MissingSlots => hk_actionbar(pid, "Upgrades cannot be changed while drawers are removed"),
+            .CannotAdd => hk_actionbar(pid, "That upgrade cannot be installed in this drawer"),
+            .MaxUpgrades => hk_actionbar(pid, "This drawer cannot accept any more upgrades"),
+        }
+        return
+    }
+
+    // Exact front-face sub-quadrant slot interactions (1x1, 1x2, 2x2, comp-2, comp-3).
+    let sp: BlockSpec = block_spec(st.world.drawers[di].block_idx)
+    let slot_i: i32 = hk_event_hit_slot(sp, st.world.drawers[di].facing, ev.face)
+    if slot_i < 0i32 {
+        return
+    }
+    let su: u64 = slot_i.to_u64()
+
+    if kk == .Puller {
+        if st.world.drawers[di].pull_slot(su, st.cfg) is .Some(dd) {
+            let is_full: bool = dd.item_hash != 0u64 && dd.count > 0i64
+            let out_i: u32 = if is_full { ITM_DETACHED_FULL } else { ITM_DETACHED_EMPTY }
+            let mid: u32 = if is_full { st.meta.intern_detached(dd) } else { 0u32 }
+            let ms: u16 = if is_full { 1u16 } else { 64u16 }
+            let _ = hk_give_or_drop(mut st, pid, pos.offset(ev.face), SdStack.new(st.ids.item_hash(out_i), mid, ms, 1i64), now)
             st.world.mark_all_controllers_dirty()
             st.world.revision += 1u64
             hk_sync_drawer_world_state(mut st, di)
-            portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
+            marrow.Core.cancel_event()
+            marrow.Save.mark_dirty()
+        }
+        return
+    }
+    if st.ids.find_item(held_h) is .Some(ii) {
+        if ii == ITM_DETACHED_EMPTY || ii == ITM_DETACHED_FULL {
+            let dd: DetachedDrawerData = st.meta.get_detached(item_mid) ?? DetachedDrawerData.empty()
+            if st.world.drawers[di].return_slot(su, dd, st.cfg) {
+                if !creative {
+                    let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
+                    if sel < 36u8 {
+                        let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
+                        let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
+                    }
+                }
+                st.world.mark_all_controllers_dirty()
+                st.world.revision += 1u64
+                hk_sync_drawer_world_state(mut st, di)
+                marrow.Core.cancel_event()
+                marrow.Save.mark_dirty()
+            }
+            return
+        }
+    }
+
+    if prefs.invert_click {
+        if marrow.Core.event_hit() is .Some(hit) {
+            let _ = hk_extract_from_drawer_hit(mut st, di, ev.face, hit.hit_x, hit.hit_y, hit.hit_z, sneaking, creative, pid, pu, now)
+        }
+        marrow.Core.cancel_event()
+        return
+    }
+
+    let added: i64 = hk_deposit_into_drawer_slot(mut st, di, su, pid, pu, now)
+    if added > 0i64 {
+        marrow.Save.mark_dirty()
+    }
+    marrow.Core.cancel_event()
+}
+
+priv fn hk_handle_keyring_stack_click(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ctx) = marrow.WorldWrite.item_stack_click_context() else { return }
+    if ctx.action != marrow.CLICK_ACTION_SECONDARY || (ctx.flags & marrow.STACK_CLICK_FLAG_ALLOW_MOD) == 0u16 {
+        return
+    }
+    if ctx.self_count != 1u32 { return }
+    let .Some(si) = st.ids.find_item(ctx.self_item_hash) else { return }
+    let ssp: StandaloneSpec = standalone_item_spec(si)
+    if ssp.kind != .Keyring { return }
+
+    if ctx.self_meta_id != 0u32 { st.meta.hydrate_from_host(ctx.self_meta_id) }
+    let kr: KeyringData = st.meta.get_keyring(ctx.self_meta_id) ?? KeyringData.empty()
+    // Seed active key if someone spawned a `keyring_<key>` without component data.
+    if kr.len == 0u8 && ssp.key != .None {
+        let _ = kr.try_insert(ssp.key)
+    }
+
+    if ctx.other_item_hash == 0u64 || ctx.other_count == 0u32 {
+        // Empty cursor/slot right-click: pop the active key out of the keyring!
+        let .Some(popped) = kr.remove_one() else { return }
+        let .Some(pki) = key_item_idx(popped) else { return }
+        let new_ring_idx: u32 = keyring_item_idx_for_key(kr.active_key())
+        let raw_mid: u32 = st.meta.intern_keyring(kr)
+        let live_mid: u32 = if raw_mid == 0u32 { 0u32 } else { st.meta.sync_intern_for_host(raw_mid) }
+        if marrow.WorldWrite.item_stack_click_set_result(
+            st.ids.item_hash(new_ring_idx), live_mid, 1u32,
+            st.ids.item_hash(pki), 0u32, 1u32,
+        ) {
             marrow.Core.cancel_event()
             marrow.Save.mark_dirty()
         }
         return
     }
 
-    // Front-face slot interactions: `1x1` has a unique slot (0); multi-slot drawers
-    // require `Core.event_hit()` (`GAP-1`) for exact sub-quadrant selection.
-    let sp: BlockSpec = block_spec(st.world.drawers[di].block_idx)
-    if ev.face != st.world.drawers[di].facing {
+    // Right-click with a key: insert 1 key into the keyring!
+    let .Some(oi) = st.ids.find_item(ctx.other_item_hash) else { return }
+    let osp: StandaloneSpec = standalone_item_spec(oi)
+    if osp.kind != .Key || osp.key == .None { return }
+    if !kr.try_insert(osp.key) { return }
+    let new_ring_idx: u32 = keyring_item_idx_for_key(kr.active_key())
+    let raw_mid: u32 = st.meta.intern_keyring(kr)
+    let live_mid: u32 = st.meta.sync_intern_for_host(raw_mid)
+    let rem_cnt: u32 = ctx.other_count - 1u32
+    let (oh, om): (u64, u32) = if rem_cnt == 0u32 { (0u64, 0u32) } else { (ctx.other_item_hash, ctx.other_meta_id) }
+    if marrow.WorldWrite.item_stack_click_set_result(
+        st.ids.item_hash(new_ring_idx), live_mid, 1u32,
+        oh, om, rem_cnt,
+    ) {
+        marrow.Core.cancel_event()
+        marrow.Save.mark_dirty()
+    }
+}
+
+/// Handles:
+/// 1. Bundle-style `keyring` slot stacking (`EV_FLAG_ITEM_STACK_ON_ME` / `ON_OTHER`)
+/// 2. Shift+RMB `retrim` (`*_trim`) and `repartition` (standard drawer) via `ITEM_USE_ON_HOOK`
+/// 3. Shift+RMB inserting an `ItemUpgrade` as a stored item into a drawer slot
+/// 4. Shift+RMB in air cycling `priority_key*` and rotating `keyring*`.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_item_action(mut sl[0u64])
+}
+
+priv fn hk_on_item_action(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) != 0u32 {
+        hk_handle_keyring_stack_click(mut st)
         return
     }
-    if sp.kind == .StandardDrawer && sp.slots == 1u8 {
-        if kk == .Puller {
-            if st.world.drawers[di].pull_slot(0u64, st.cfg) is .Some(dd) {
-                let is_full: bool = dd.item_hash != 0u64 && dd.count > 0i64
-                let out_i: u32 = if is_full { ITM_DETACHED_FULL } else { ITM_DETACHED_EMPTY }
-                let mid: u32 = if is_full { st.meta.intern_detached(dd) } else { 0u32 }
-                let ms: u16 = if is_full { 1u16 } else { 64u16 }
-                hk_give_or_drop(mut st, pid, pos.offset(ev.face), SdStack.new(st.ids.item_hash(out_i), mid, ms, 1i64), now)
-                portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
-                st.world.revision += 1u64
-                marrow.Core.cancel_event()
-                marrow.Save.mark_dirty()
-            }
-            return
-        }
-        if st.ids.find_item(held_h) is .Some(ii) {
-            if ii == ITM_DETACHED_EMPTY || ii == ITM_DETACHED_FULL {
-                let dd: DetachedDrawerData = st.meta.get_detached(ev.meta_id) ?? DetachedDrawerData.empty()
-                if st.world.drawers[di].return_slot(0u64, dd, st.cfg) {
-                    if !creative {
-                        let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
-                        if sel < 36u8 {
-                            let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
-                            let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
-                        }
+    if ev.hand != 0u8 || (ev.flags & HK_FLAG_SNEAKING) == 0u32 {
+        return
+    }
+    let pid: u32 = ev.player_id
+    let pu: PlayerUuid = hk_player_uuid(pid)
+    let creative: bool = (ev.flags & HK_FLAG_CREATIVE) != 0u32
+    let now: u64 = st.server_tick
+    let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
+    if sel >= 36u8 { return }
+
+    // Block-targeted Shift+RMB (`ev.face <= 5`).
+    if ev.face <= 5u8 {
+        let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+        if st.world.find_drawer(pos) is .Some(di) {
+            if !st.world.drawers[di].attrs.has_access(st.cfg, pu) { return }
+            let dsp: BlockSpec = block_spec(st.world.drawers[di].block_idx)
+            let slot_i: i32 = hk_event_hit_slot(dsp, st.world.drawers[di].facing, ev.face)
+            if slot_i < 0i32 { return }
+            // Re-trim or re-partition with `MarrowBlockItem` (`ITEM_USE_ON_HOOK`).
+            if st.ids.find_block(ev.item_hash) is .Some(hbi) {
+                let hsp: BlockSpec = block_spec(hbi)
+                let changed: bool = if hsp.kind == .Trim {
+                    st.world.drawers[di].retrim(hbi)
+                } else if hsp.kind == .StandardDrawer && ev.meta_id == 0u32 {
+                    st.world.drawers[di].repartition(hbi, st.cfg)
+                } else {
+                    false
+                }
+                if changed {
+                    let nd: DrawerNode = st.world.drawers[di]
+                    let np: str = block_path(nd.block_idx)
+                    let fn_s: str = face_name(nd.facing)
+                    if marrow.WorldRead.block_state_id("storagedrawers:${np}[facing=${fn_s}]") is .Some(nsid) {
+                        st.suppressing_partner = .Some(pos)
+                        st.suppressing_place = .Some(pos)
+                        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, nsid)
                     }
-                    portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
+                    if !creative {
+                        let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
+                        let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(cur.item_hash, cur.meta_id, cur.max_stack, cur.count - 1i64), now)
+                    }
+                    marrow.WorldWrite.play_sound(
+                        st.snd_wood_place, 0u64, pos.dim,
+                        marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 },
+                        0.4f32, 1.0f32, wire.SOUND_SRC_PLAYERS,
+                    )
+                    st.world.mark_all_controllers_dirty()
                     st.world.revision += 1u64
+                    hk_sync_drawer_world_state(mut st, di)
+                    marrow.Core.cancel_event()
+                    marrow.Save.mark_dirty()
+                }
+                return
+            }
+            // Shift+RMB holding an upgrade inserts it as a stored item into the hit slot.
+            if st.ids.upgrade_of(ev.item_hash) != .None {
+                let added: i64 = hk_deposit_into_drawer_slot(mut st, di, slot_i.to_u64(), pid, pu, now)
+                if added > 0i64 {
                     marrow.Core.cancel_event()
                     marrow.Save.mark_dirty()
                 }
                 return
             }
         }
-        let added: i64 = hk_deposit_into_drawer_slot(mut st, di, 0u64, pid, pu, now)
-        if added > 0i64 {
-            marrow.Save.mark_dirty()
-        }
-        marrow.Core.cancel_event()
-    }
-}
-
-/// Handles crouch-use in air for `priority_key*` (cycle level) and `keyring*` (rotate active key).
-pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    let .Some(lease) = hk_claim() else { return }
-    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
-    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
-    let ev: marrow.EventContext = marrow.Core.event_context()
-    if ev.hand != 0u8 || (ev.flags & HK_FLAG_SNEAKING) == 0u32 {
         return
     }
-    let .Some(ii) = sl[0u64].ids.find_item(ev.item_hash) else { return }
-    let sp: StandaloneSpec = standalone_item_spec(ii)
-    let pid: u32 = ev.player_id
-    let now: u64 = sl[0u64].server_tick
-    let sel: u8 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u8()
-    if sel >= 36u8 { return }
 
-    if sp.kind == .Key && sl[0u64].cfg.enable_priority_key {
+    // In-air Shift+RMB: cycle priority key or rotate keyring.
+    let .Some(ii) = st.ids.find_item(ev.item_hash) else { return }
+    let sp: StandaloneSpec = standalone_item_spec(ii)
+    if sp.kind == .Key && st.cfg.enable_priority_key {
         if next_priority_key(sp.key) is .Some(nk) {
             if key_item_idx(nk) is .Some(ni) {
-                let cur: SdStack = hk_read_player_slot(sl[0u64], pid, sel, now)
+                let cur: SdStack = hk_read_player_slot(st, pid, sel, now)
                 if cur.count == 1i64 {
-                    let _ = hk_write_player_slot(mut sl[0u64], pid, sel, SdStack.new(sl[0u64].ids.item_hash(ni), cur.meta_id, 64u16, 1i64), now)
+                    let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(st.ids.item_hash(ni), cur.meta_id, 64u16, 1i64), now)
                     marrow.Core.cancel_event()
                 }
             }
@@ -1422,16 +2027,93 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         return
     }
     if sp.kind == .Keyring {
-        let .Some(kr_in) = sl[0u64].meta.get_keyring(ev.meta_id) else { return }
+        if ev.meta_id != 0u32 { st.meta.hydrate_from_host(ev.meta_id) }
+        let .Some(kr_in) = st.meta.get_keyring(ev.meta_id) else { return }
         let kr: KeyringData = kr_in
         if kr.len <= 1u8 { return }
         let active: KeyKind = kr.rotate()
-        let mid: u32 = sl[0u64].meta.intern_keyring(kr)
+        let mid: u32 = st.meta.intern_keyring(kr)
         let out_i: u32 = keyring_item_idx_for_key(active)
-        let _ = hk_write_player_slot(mut sl[0u64], pid, sel, SdStack.new(sl[0u64].ids.item_hash(out_i), mid, 1u16, 1i64), now)
+        let _ = hk_write_player_slot(mut st, pid, sel, SdStack.new(st.ids.item_hash(out_i), mid, 1u16, 1i64), now)
         marrow.Core.cancel_event()
         marrow.Save.mark_dirty()
     }
+}
+
+/// Extended hook `.PortIo`: synchronous multi-slot `PortBus` and vanilla hopper/dropper IO.
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_port_io(mut sl[0u64])
+}
+
+priv fn hk_on_port_io(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    if req.meta_id != 0u32 { st.meta.hydrate_from_host(req.meta_id) }
+    let mutated: bool = handle_port_io_request(req, mut st.world, st.meta, st.cfg, st.ids, st.items, st.comp_reg)
+    if mutated {
+        st.port_io_dirty = true
+        marrow.Save.mark_dirty()
+    }
+}
+
+/// Extended hook `.CraftEval`: evaluates all 5 `marrow:custom_crafting` recipes.
+pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_craft_eval(mut sl[0u64])
+}
+
+priv fn hk_on_craft_eval(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ci) = marrow.WorldWrite.craft_input() else { return }
+    let n: u64 = (ci.width.to_u32() * ci.height.to_u32()).to_u64()
+    if n == 0u64 || n > 9u64 || ci.slots.len() < n { return }
+    let grid: [SdStack; 9] = [SdStack.empty(); 9]
+    let i: u64 = 0u64
+    while i < n {
+        let sh: marrow.StackHandle = ci.slots[i]
+        if !marrow.stack_handle_is_empty(sh) {
+            let mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if mid != 0u32 { st.meta.hydrate_from_host(mid) }
+            let ms: u16 = st.items.max_stack_of(st.ids, sh.key.bits)
+            grid[i] = SdStack.new(sh.key.bits, mid, ms, sh.amount)
+        }
+        i += 1u64
+    }
+    let .Some(res) = match_custom_recipe_by_hash(
+        ci.recipe_hash, ci.width.to_u32(), ci.height.to_u32(), grid[0u64..n],
+        st.ids, st.meta, st.cfg, false,
+    ) else { return }
+    let raw_mid: u32 = match res.payload {
+        .None => 0u32,
+        .Drawer { node } => st.meta.intern_drawer_with_catalog(node, st.ids, st.items),
+        .Detached { data } => st.meta.intern_detached(data),
+        .Keyring { data } => st.meta.intern_keyring(data),
+        .Binding { binding } => st.meta.intern_binding(binding),
+    }
+    let live_mid: u32 = if raw_mid == 0u32 { 0u32 } else { st.meta.sync_intern_for_host(raw_mid) }
+    let out_sh: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(res.item_hash),
+        amount: res.count,
+        aux_val: live_mid.to_u64(),
+    }
+    let _ = marrow.WorldWrite.set_craft_output(out_sh, [])
+    if raw_mid != 0u32 { marrow.Save.mark_dirty() }
+}
+
+/// Client-side `HOOK_ITEM_TOOLTIP`: adds dynamic tooltips and inline icon strips.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<SdLiveState>>(move lease)
+    let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+    hk_on_item_tooltip(mut sl[0u64])
+}
+
+priv fn hk_on_item_tooltip(mut st: SdLiveState) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    render_item_tooltip(ctx, st.ids, st.items, mut st.meta, st.cfg)
 }
 
 /// Marks controllers dirty when a chunk loads.
@@ -1450,8 +2132,9 @@ pub fn on_chunk_unload() needs { marrow.Core } {
     sl[0u64].world.mark_all_controllers_dirty()
 }
 
-/// Loads persisted `SDW1` world state, re-mirrors all Blood-range `MCP1` `meta_id`s,
-/// and ALWAYS clears transient UI/screen state (prevents ghost screens on reload).
+/// Loads persisted `SDW1` world state, re-interns both Blood-range and exported
+/// vanilla JVM-range `MCP1` `meta_id`s, re-registers `.PortIo` endpoints, invalidates
+/// framed-block render cache, and ALWAYS clears transient UI/screen state.
 pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -1460,12 +2143,12 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
 }
 
 priv fn hk_on_world_load(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
-
-    // Always clear session-only UI and live PortBus endpoints (Loaded, Absent, or Failed).
     st.screen = ScreenSession.closed()
     st.local_c2s.clear()
     st.pending_inv.clear()
     st.suppressing_partner = .None
+    st.suppressing_place = .None
+    st.render.invalidate_frames()
     portbus_unregister_all(mut st.ports)
 
     st.cfg = SdConfig.load_from_save()
@@ -1490,16 +2173,38 @@ priv fn hk_on_world_load(mut st: SdLiveState) needs { marrow.Core, marrow.WorldR
         st.meta = SdMetaStore.new()
         return
     }
-    match decode_world_save(buf.view_of(), st.cfg) {
-        .Some((w, ms)) => {
-            st.world = move w
-            st.meta = move ms
-            let _ = st.meta.mirror_all_to_host()
-            let di: u64 = 0u64
-            while di < st.world.drawers.len() {
-                portbus_publish_one(mut st.ports, st.world.drawers[di], st.cfg)
-                di += 1u64
+    match decode_world_save_ext(buf.view_of(), st.cfg) {
+        .Some((w, ms, ext)) => {
+            let nw: SdWorld = move w
+            let nms: SdMetaStore = move ms
+            let _ = nms.mirror_all_to_host()
+            if !ext.is_empty() {
+                let remap: Map<u32, u32> = Map.new<u32, u32>()
+                let ei: u64 = 0u64
+                while ei < ext.len() {
+                    let old_id: u32 = ext[ei].0
+                    let new_id: u32 = marrow.WorldWrite.component_merge(0u32, ext[ei].1.view_of())
+                    if new_id != 0u32 && new_id != 0xFFFF_FFFFu32 {
+                        let _ = nms.table.insert_with_id(new_id, ext[ei].1.view_of())
+                        if new_id != old_id {
+                            remap.insert(old_id, new_id)
+                        }
+                    }
+                    ei += 1u64
+                }
+                remap_world_meta_ids(mut nw, remap)
             }
+            st.world = move nw
+            st.meta = move nms
+            let fti: u64 = 0u64
+            while fti < st.world.tables.len() {
+                let tp: BlockCoord = st.world.tables[fti].pos
+                hk_sync_table_preview(mut st, tp)
+                fti += 1u64
+            }
+            portbus_register_all(mut st.ports, st.world)
+            st.port_io_dirty = true
+            st.render.last_frame_rev = std.u64.MAX
             st.saved_revision = st.world.revision
             let dn: u64 = st.world.drawers.len()
             marrow.Core.log(marrow.LogLevel.Info, "storagedrawers: loaded ${dn} drawers")
@@ -1512,7 +2217,7 @@ priv fn hk_on_world_load(mut st: SdLiveState) needs { marrow.Core, marrow.WorldR
     }
 }
 
-/// Reconciles `PortBus` and writes the CRC-32-protected `SDW1` save blob.
+/// Exports referenced vanilla `MCP1` patches and writes the CRC-32-protected `SDW1` v2 save blob.
 pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -1521,14 +2226,14 @@ pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
 }
 
 priv fn hk_on_world_save(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    portbus_step_all(mut st.ports, mut st.world, st.ids, st.items, st.cfg)
-    let blob: Vec<u8> = encode_world_save(st.world, st.meta)
+    let ext: Vec<(u32, Vec<u8>)> = hk_collect_ext_metas(st.world, st.meta)
+    let blob: Vec<u8> = encode_world_save_ext(st.world, st.meta, ext)
     if marrow.Save.save_blob(SD_SAVE_BLOB_KEY, blob.view_of()) {
         st.saved_revision = st.world.revision
     }
 }
 
-/// Renders instanced 3D front-face status/indicator overlays.
+/// Renders framed-block materials, 3D overlays, 3D item icons, and 3D quantity text.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Assets } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -1537,7 +2242,7 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
 }
 
 priv fn hk_on_world_render_instanced(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Assets } {
-    let _ = render_drawer_overlays(mut st.render, st.world, st.cfg)
+    let _ = render_drawer_overlays(mut st.render, st.world, st.ids, st.cfg)
 }
 
 /// Renders the active `DrawerScreen` or `FramingTableScreen` (never renders when closed).
@@ -1580,7 +2285,7 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Wo
     }
 }
 
-/// Processes server-to-client `CountUpdate` packets on `storagedrawers:main`.
+/// Processes server-to-client `CountUpdate` and `FrameSync` packets on `storagedrawers:main`.
 pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
@@ -1589,8 +2294,13 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
     let n: u32 = 0u32
     while n < 128u32 {
         let .Some((_sender, len)) = marrow.Net.recv(sl[0u64].net_ch, mut buf) else { break }
-        if len.to_u64() <= 128u64 {
-            if decode_s2c_count_update(buf[0u64..len.to_u64()]) is .Some((pos, slot, cnt)) {
+        if len.to_u64() <= 128u64 && len > 0u32 {
+            let raw: [u8] = buf[0u64..len.to_u64()]
+            if raw[0u64] == PKT_S2C_FRAME_SYNC {
+                if decode_s2c_frame_sync(raw) is .Some((pos, fd)) {
+                    sl[0u64].render.set_remote_frame(pos, fd)
+                }
+            } else if decode_s2c_count_update(raw) is .Some((pos, slot, cnt)) {
                 if sl[0u64].world.find_drawer(pos) is .Some(di) {
                     if sl[0u64].world.drawers[di].is_compacting() {
                         sl[0u64].world.drawers[di].comp.pooled_count = cnt

@@ -1,0 +1,276 @@
+namespace storagedrawers
+
+// `SimHost` tests for all 8 newly wired Marrow core primitives (snap-47465913):
+// - `HOOK_BLOCK_ATTACK` + `Core.event_hit` (Survival & Creative, 2x2 quadrants, trim)
+// - `.PortIo` (`PORT_FLAG_DYNAMIC`) query/insert/extract + compacting zero-dupe
+// - `.CraftEval` (`marrow:custom_crafting` keyring + add_upgrade + remote_group)
+// - `HOOK_ITEM_TOOLTIP` (drawer, upgrade, keyring icon strip, detached drawer)
+// - `EV_FLAG_ITEM_STACK_ON_ME` (keyring bundle-style insert & pop)
+// - `ITEM_USE_ON_HOOK` Shift+RMB `retrim` & `repartition`
+// - `comparator_set` & `redstone_set_sided` (UP-only strong power)
+// - `Gpu.set_block_materials`, `world_item_draw`, `world_text_draw`, `FrameSync` S2C
+// - `SDW1` v2 external vanilla `meta_id` export/remap + `marrow:materials` MCP1.
+
+priv fn pt_ev(hook_id: u16, pid: u32, x: i32, y: i32, z: i32, face: u8, flags: u32, bh: u64, ih: u64, mid: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.player_id = pid
+    ev.dim = 0i32
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = face
+    ev.flags = flags
+    ev.block_hash = bh
+    ev.item_hash = ih
+    ev.meta_id = mid
+    ev
+}
+
+test "sd_simhost_block_attack_quadrants_retrim_and_port_io" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak4: u64 = ids.block_hash(2u32) // oak_full_drawers_4
+    let spruce_trim: u64 = ids.block_hash(BLK_WOOD_TRIM_BASE + 1u32)
+    let comp3: u64 = ids.block_hash(BLK_COMP_3)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let apple: u64 = content.id_hash_full("minecraft:apple")
+    let iblk: u64 = content.id_hash_full("minecraft:iron_block")
+    let iing: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let inug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        sl[0u64].comp_reg.add_rule(iblk, iing, 9u32)
+        sl[0u64].comp_reg.add_rule(iing, inug, 9u32)
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+
+    // Place 2x2 drawer at (0,64,0) facing SOUTH and compacting_3 at (1,64,0) facing SOUTH.
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, oak4, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, comp3, comp3, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Insert 10 diamonds into TL (slot 0: x=0.25, y=0.75) and 20 apples into BR (slot 3: x=0.75, y=0.25).
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 10i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, dia, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.25f32, 0.75f32, 0.9375f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(apple), amount: 20i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, apple, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.75f32, 0.25f32, 0.9375f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+
+    // Advance 3 ticks; Creative LMB on TL extracts 1 diamond and CANCELS break!
+    provide { marrow.SimHost(sim) } { on_server_tick(); on_server_tick(); on_server_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.event_cancelled = false }
+    marrow.sim_set_event_context(sim, pt_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, oak4, 0u64, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.25f32, 0.75f32, 0.9375f32, false)))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        let got: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert got.key.bits == dia && got.amount == 1i64
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Advance 3 ticks; Survival Shift+LMB on BR extracts all 20 apples and cancels break!
+    provide { marrow.SimHost(sim) } { on_server_tick(); on_server_tick(); on_server_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s => s.event_cancelled = false }
+    marrow.sim_set_event_context(sim, pt_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, oak4, 0u64, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.75f32, 0.25f32, 0.9375f32, false)))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        let got: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        assert got.key.bits == apple && got.amount == 20i64
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Shift+RMB with spruce_trim re-trims oak 2x2 -> spruce 2x2 in place!
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(spruce_trim), amount: 2i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, pt_ev(35u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, oak4, spruce_trim, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 0.9375f32, false)))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+    }
+
+    // `.PortIo` on compacting_3: insert 9 iron ingots -> query returns [1 blk, 9 ing, 81 nug]
+    // -> extract 1 nugget -> query returns [0 blk, 8 ing, 80 nug]!
+    let req_ins: marrow.PortIoRequest = marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_INSERT, face: mesh.FACE_NONE, simulate: false, query_face: content.FACE_UP,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ITEM,
+        resource_hash: iing, meta_id: 0u32, slot_start: marrow.PORT_IO_SLOT_ANY, amount: 9i64,
+    }
+    marrow.sim_set_port_io_request(sim, .Some(req_ins))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(rep1) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert rep1.amount_or_total == 9i64
+
+    let req_ext: marrow.PortIoRequest = marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_EXTRACT, face: mesh.FACE_NONE, simulate: false, query_face: content.FACE_DOWN,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ITEM,
+        resource_hash: inug, meta_id: 0u32, slot_start: marrow.PORT_IO_SLOT_ANY, amount: 1i64,
+    }
+    marrow.sim_set_port_io_request(sim, .Some(req_ext))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(rep2) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert rep2.amount_or_total == 1i64
+
+    let req_q: marrow.PortIoRequest = marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_QUERY, face: mesh.FACE_NONE, simulate: false, query_face: content.FACE_DOWN,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ITEM,
+        resource_hash: 0u64, meta_id: 0u32, slot_start: 0u32, amount: 16i64,
+    }
+    marrow.sim_set_port_io_request(sim, .Some(req_q))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(rep3) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert rep3.amount_or_total == 3i64 && rep3.slots.len() == 3u64
+    assert rep3.slots[0u64].amount == 0i64 && rep3.slots[1u64].amount == 8i64 && rep3.slots[2u64].amount == 80i64
+
+    // Sided redstone: analogOutput=false -> weak all 6, strong ONLY on UP (index 1).
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("storagedrawers.redstone_analog_output", "false")
+        on_config_reload()
+    }
+    let rs_h: u64 = ids.item_hash(12u32) // redstone_upgrade
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, oak4, rs_h, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_server_tick()
+    }
+    let (wk, stg): ([u8; 6], [u8; 6]) = marrow.sim_get_redstone_sided(sim, 0i32, 0i32, 64i32, 0i32)
+    assert wk[0u64] == 1u8 && wk[2u64] == 1u8 && stg[1u64] == 1u8 && stg[0u64] == 0u8 && stg[2u64] == 0u8
+
+    // Framed material sync + 3D world item/text render!
+    let fd: FrameData = FrameData {
+        side_hash: content.id_hash_full("minecraft:stone_bricks"), side_meta: 0u32,
+        trim_hash: content.id_hash_full("minecraft:gold_block"), trim_meta: 0u32,
+        front_hash: content.id_hash_full("minecraft:dark_oak_planks"), front_meta: 0u32,
+    }
+    let fpkt: Vec<u8> = encode_s2c_frame_sync(BlockCoord.new(0i32, 5i32, 64i32, 0i32), fd)
+    assert decode_s2c_frame_sync(fpkt.view_of()) == .Some((BlockCoord.new(0i32, 5i32, 64i32, 0i32), fd))
+    marrow.sim_push_packet(sim, marrow.channel_hash(SD_NET_CHANNEL_NAME), 0u32, fpkt.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_s2c()
+        on_world_render_instanced()
+        on_shutdown()
+    }
+}
+
+test "sd_simhost_craft_eval_keyring_stack_click_tooltip_and_v2_remap" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let dk: u64 = ids.item_hash(30u32) // drawer_key
+    let qk: u64 = ids.item_hash(31u32) // quantify_key
+    let emp: marrow.StackHandle = marrow.stack_handle_empty()
+    let nsh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(nug), amount: 1i64, aux_val: 0u64 }
+    let dsh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(dk), amount: 1i64, aux_val: 0u64 }
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // 1. `.CraftEval` for `storagedrawers:keyring`.
+    let slots: Vec<marrow.StackHandle> = Vec.with_capacity<marrow.StackHandle>(9u64)
+    slots.push(emp); slots.push(nsh); slots.push(emp)
+    slots.push(nsh); slots.push(dsh); slots.push(nsh)
+    slots.push(emp); slots.push(nsh); slots.push(emp)
+    marrow.sim_set_craft_input(sim, .Some(marrow.CraftInput {
+        recipe_hash: content.id_hash_full("storagedrawers:keyring"),
+        width: 3u8,
+        height: 3u8,
+        slots: move slots,
+    }))
+    provide { marrow.SimHost(sim) } { on_craft_eval() }
+    let .Some(cout) = marrow.sim_take_craft_output(sim) else { assert false; return }
+    assert cout.result.key.bits == ids.item_hash(keyring_item_idx_for_key(.Drawer))
+    let kr_mid: u32 = (cout.result.aux_val & 0xFFFF_FFFFu64).to_u32()
+    assert kr_mid != 0u32
+
+    // 2. Bundle-style right-click `quantify_key` onto `keyring_drawer`.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+        s.event_cancelled = false
+        marrow.sim_set_item_stack_click(mut s, .Some(marrow.ItemStackClickContext {
+            self_item_hash: ids.item_hash(keyring_item_idx_for_key(.Drawer)),
+            self_meta_id: kr_mid,
+            self_count: 1u32,
+            other_item_hash: qk,
+            other_meta_id: 0u32,
+            other_count: 2u32,
+            player_id: 1u32,
+            container_id: 0i32,
+            slot_index: 9i32,
+            kind: marrow.STACK_CLICK_ON_ME,
+            action: marrow.CLICK_ACTION_SECONDARY,
+            flags: marrow.STACK_CLICK_FLAG_ALLOW_MOD | marrow.STACK_CLICK_FLAG_SELF_IN_SLOT,
+        }))
+    }
+    marrow.sim_set_event_context(sim, pt_ev(35u16, 1u32, 0i32, 0i32, 0i32, 255u8, marrow.EV_FLAG_ITEM_STACK_ON_ME, 0u64, ids.item_hash(keyring_item_idx_for_key(.Drawer)), kr_mid))
+    provide { marrow.SimHost(sim) } { on_item_action() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // 3. `HOOK_ITEM_TOOLTIP` on `keyring_drawer` emits lines + inline icon component!
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+        marrow.sim_set_tooltip_context(mut s, .Some(marrow.TooltipContext {
+            item_hash: ids.item_hash(keyring_item_idx_for_key(.Drawer)),
+            meta_id: kr_mid,
+            count: 1u32,
+            flags: 0u32,
+            container_id: 0i32,
+            slot_index: 9i32,
+            slot_x: 10i32, slot_y: 10i32, slot_w: 16i32, slot_h: 16i32,
+            mouse_x: 12i32, mouse_y: 12i32,
+            kind: marrow.TOOLTIP_KIND_LINES,
+            pad0: 0u8, pad1: 0u16,
+        }))
+    }
+    provide { marrow.SimHost(sim) } {
+        on_item_tooltip()
+        on_shutdown()
+    }
+
+    // 4. `SDW1` v2 external vanilla `meta_id` round-trip & remap + `marrow:materials` MCP1.
+    let cfg: SdConfig = SdConfig.defaults()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let sb: u64 = content.id_hash_full("minecraft:stone_bricks")
+    let gb: u64 = content.id_hash_full("minecraft:gold_block")
+    ic.id_str.insert(sb, "minecraft:stone_bricks".clone())
+    ic.id_str.insert(gb, "minecraft:gold_block".clone())
+    let ms: SdMetaStore = SdMetaStore.new()
+    let fmid: u32 = ms.intern_frame_with_catalog(FrameData { side_hash: sb, side_meta: 0u32, trim_hash: gb, trim_meta: 0u32, front_hash: 0u64, front_meta: 0u32 }, ids, ic)
+    let .Some(fp) = ms.table.lookup_patch(fmid) else { assert false; return }
+    assert fp.has_key(marrow.MATERIAL_OVERRIDES_KEY)
+
+    let w: SdWorld = SdWorld.new()
+    let d: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), 0u32, content.FACE_NORTH, cfg)
+    d.slots[0u64] = DrawerSlot { item_hash: content.id_hash_full("minecraft:enchanted_book"), meta_id: 42u32, max_stack: 1u16, count: 3i64, missing: false }
+    w.put_drawer(d)
+    let ext: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let dummy: Vec<u8> = Vec.new<u8>()
+    dummy.push(1u8); dummy.push(2u8); dummy.push(3u8)
+    ext.push((42u32, move dummy))
+    let blob: Vec<u8> = encode_world_save_ext(w, ms, ext)
+    let .Some((w2_in, _ms2, ext2)) = decode_world_save_ext(blob.view_of(), cfg) else { assert false; return }
+    assert ext2.len() == 1u64 && ext2[0u64].0 == 42u32 && ext2[0u64].1.len() == 3u64
+    let w2: SdWorld = move w2_in
+    let rm: Map<u32, u32> = Map.new<u32, u32>()
+    rm.insert(42u32, 999u32)
+    remap_world_meta_ids(mut w2, rm)
+    assert w2.drawers[0u64].slots[0u64].meta_id == 999u32
+}

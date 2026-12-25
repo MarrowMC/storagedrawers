@@ -3,6 +3,13 @@ namespace storagedrawers
 // Declarative `MCNT` content registration harvested automatically by
 // `marrow fuse --compile` via `pub fn register_content`.
 
+/// Custom `MBSP` enum property path for compacting drawers (`open1,open2,open3`).
+pub const PROP_PATH_SLOTS: str = "slots"
+/// Custom `MBSP` enum property path for `framing_table` (`right,left`).
+pub const PROP_PATH_PART: str = "part"
+/// Custom `MBSP` enum property path for `keybutton_*` (`floor,wall,ceiling`).
+pub const PROP_PATH_FACE: str = "face"
+
 priv fn def_reg_msh2_all(
     mut pack: content.ContentPackBuilder,
     path: str,
@@ -36,26 +43,33 @@ priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
     } else {
         content.TOOL_AXE
     }
-    let render_layer: u8 = if sp.kind == .KeyButton || sp.framed {
+    let render_layer: u8 = if sp.framed {
+        content.RENDER_TRANSLUCENT
+    } else if sp.kind == .KeyButton {
         content.RENDER_CUTOUT
     } else {
         content.RENDER_SOLID
     }
+    let drawer_flags: u32 = content.BLK_SUB_BOX_SHAPE
+        | content.BLK_ATTACK_INTERACT
+        | content.BLK_HAS_COMPARATOR
+        | content.BLK_NO_SUFFOCATE
+        | content.BLK_NO_REDSTONE_CONDUCT
     let flags: u32 = match sp.kind {
-        .StandardDrawer => content.BLK_SUB_BOX_SHAPE,
-        .CompactingDrawer => content.BLK_SUB_BOX_SHAPE,
+        .StandardDrawer => drawer_flags,
+        .CompactingDrawer => drawer_flags,
         .Trim => if sp.framed { 0u32 } else { content.BLK_OPAQUE | content.BLK_TICKLESS },
         .Controller => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
         .ControllerIo => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
         .FramingTable => content.BLK_SUB_BOX_SHAPE,
-        .KeyButton => content.BLK_SUB_BOX_SHAPE | content.BLK_FACE_CLICKED | content.BLK_NO_COLLISION,
+        .KeyButton => content.BLK_SUB_BOX_SHAPE | content.BLK_NO_COLLISION,
     }
     let state_bits: u16 = match sp.kind {
         .StandardDrawer => content.STATE_FACING,
-        .CompactingDrawer => content.STATE_FACING | content.STATE_TIER,
+        .CompactingDrawer => content.STATE_FACING,
         .Controller => content.STATE_FACING,
-        .FramingTable => content.STATE_FACING | content.STATE_ACTIVE,
-        .KeyButton => content.STATE_FACING_6 | content.STATE_POWERED,
+        .FramingTable => content.STATE_FACING,
+        .KeyButton => content.STATE_FACING | content.STATE_POWERED,
         .Trim => 0u16,
         .ControllerIo => 0u16,
     }
@@ -78,7 +92,7 @@ priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
     }
 }
 
-priv fn def_make_item(max_stack: u16, category: u8, hidden: bool, block_id: u32) -> content.ItemDef {
+priv fn def_make_item(max_stack: u16, category: u8, hidden: bool, block_id: u32, flags: u32) -> content.ItemDef {
     content.ItemDef {
         id_hash: 0u64,
         name_off: 0u32,
@@ -99,10 +113,25 @@ priv fn def_make_item(max_stack: u16, category: u8, hidden: bool, block_id: u32)
         energy_cap: 0u64,
         nutrition: 0u16,
         saturation: 0.0f32,
-        flags: 0u32,
+        flags: flags,
         block_id: block_id,
         model_id: 0u32,
         tab_id: if hidden { content.CREATIVE_TAB_HIDDEN } else { content.CREATIVE_TAB_UNASSIGNED },
+    }
+}
+
+priv fn def_enum_prop(bit_width: u8, value_count: u16, default_val: u16) -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_ENUM,
+        bit_width: bit_width,
+        value_count: value_count,
+        min_val: 0i16,
+        default_val: default_val,
     }
 }
 
@@ -130,7 +159,7 @@ priv fn def_register_block_shapes(mut pack: content.ContentPackBuilder, path: st
         return
     }
     if sp.kind == .FramingTable {
-        // MarrowBlock.stateKeyFor packs HORIZONTAL_FACING (3 bits) then ACTIVE (bit 3).
+        // MarrowBlock.stateKeyFor packs HORIZONTAL_FACING (bits 0..2) then `part` (bit 3: 0=right, 1=left).
         let dn: [content.QuarterBox; 2] = framing_table_boxes(content.FACE_NORTH, false)
         def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
         let f: u8 = 2u8
@@ -144,24 +173,39 @@ priv fn def_register_block_shapes(mut pack: content.ContentPackBuilder, path: st
         return
     }
     if sp.kind == .KeyButton {
-        // MarrowBlock.stateKeyFor packs FACING (3 bits) then POWERED (bit 3).
-        let dn: [content.QuarterBox; 1] = keybutton_box(content.FACE_SOUTH, false)
+        // MarrowBlock.stateKeyFor packs HORIZONTAL_FACING (bits 0..2), POWERED (bit 3),
+        // then `face` (bits 4..5: 0=floor, 1=wall, 2=ceiling).
+        let dn: [content.QuarterBox; 1] = keybutton_box_attached(ATTACH_WALL, content.FACE_NORTH, false)
         def_reg_msh2_all(mut pack, path, content.MSH2_STATE_DEFAULT, dn)
-        let f: u8 = 0u8
-        while f < 6u8 {
-            let bo: [content.QuarterBox; 1] = keybutton_box(f, false)
-            let bp: [content.QuarterBox; 1] = keybutton_box(f, true)
-            def_reg_msh2_all(mut pack, path, f.to_u16(), bo)
-            def_reg_msh2_all(mut pack, path, f.to_u16() | 8u16, bp)
-            f += 1u8
+        let af: u8 = 0u8
+        while af < 3u8 {
+            let f: u8 = 2u8
+            while f <= 5u8 {
+                let bo: [content.QuarterBox; 1] = keybutton_box_attached(af, f, false)
+                let bp: [content.QuarterBox; 1] = keybutton_box_attached(af, f, true)
+                let base_k: u16 = f.to_u16() | (af.to_u16() << 4u16)
+                def_reg_msh2_all(mut pack, path, base_k, bo)
+                def_reg_msh2_all(mut pack, path, base_k | 8u16, bp)
+                f += 1u8
+            }
+            af += 1u8
         }
     }
 }
 
-/// Registers all 107 Storage Drawers blocks, their exact `MSH2` voxel shapes,
-/// all 166 items (107 block items + 59 standalone items), and the
-/// `storagedrawers:storagedrawers` creative tab (linked strictly by `id_hash`).
+/// Registers all 107 Storage Drawers blocks, `MBSP` state properties, `BlockSound`
+/// presets, `MBLX` extras, exact `MSH2` voxel shapes, all 166 items (107 block items
+/// + 59 standalone items), and the `storagedrawers:storagedrawers` creative tab
+/// (linked strictly by `id_hash`).
 pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Custom MBSP state properties matching exact upstream BlockState names.
+    pack.add_state_prop(SD_NS, PROP_PATH_SLOTS, "open1,open2,open3", def_enum_prop(2u8, 3u16, 0u16))
+    pack.add_state_prop(SD_NS, PROP_PATH_PART, "right,left", def_enum_prop(1u8, 2u16, 0u16))
+    pack.add_state_prop(SD_NS, PROP_PATH_FACE, "floor,wall,ceiling", def_enum_prop(2u8, 3u16, 1u16))
+    let h_slots: u64 = content.id_hash(SD_NS, PROP_PATH_SLOTS)
+    let h_part: u64 = content.id_hash(SD_NS, PROP_PATH_PART)
+    let h_face: u64 = content.id_hash(SD_NS, PROP_PATH_FACE)
+
     let tab_def: content.CreativeTabDef = content.CreativeTabDef {
         id_hash: 0u64,
         name_off: 0u32,
@@ -192,7 +236,12 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
             .Keyring => content.ITEM_TOOL,
             _ => content.ITEM_PLAIN,
         }
-        let idef: content.ItemDef = def_make_item(sp.max_stack, cat, sp.hidden, 0u32)
+        let iflags: u32 = match sp.kind {
+            .DetachedFull => content.ITEM_NO_CONTAINER_NEST,
+            .DetachedEmpty => content.ITEM_NO_CONTAINER_WHEN_META,
+            _ => 0u32,
+        }
+        let idef: content.ItemDef = def_make_item(sp.max_stack, cat, sp.hidden, 0u32, iflags)
         if sp.hidden {
             pack.add_item(SD_NS, path, idef)
         } else {
@@ -201,16 +250,44 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         j += 1u32
     }
 
-    // Register 107 blocks + MSH2 shapes + 107 matching block items.
+    // Register 107 blocks + sounds + MBSP + MBLX + MSH2 shapes + 107 matching block items.
     let i: u32 = 0u32
     while i < SD_BLOCK_COUNT {
         let sp: BlockSpec = block_spec(i)
         let path: str = block_path(i)
         let bdef: content.BlockDef = def_make_block(sp)
         pack.add_block(SD_NS, path, bdef)
+
+        let snd: content.BlockSound = if sp.stone { content.BlockSound.Stone } else { content.BlockSound.Wood }
+        let _ = pack.set_block_sound(SD_NS, path, snd)
+
+        if sp.kind == .CompactingDrawer {
+            let _ = pack.set_block_state_props(SD_NS, path, [h_slots])
+        } else if sp.kind == .FramingTable {
+            let _ = pack.set_block_state_props(SD_NS, path, [h_part])
+            let ex: content.BlockExtras = content.block_extras_default()
+            ex.partner_rule = content.PARTNER_CCW_HORIZONTAL
+            ex.push_reaction = content.PUSH_IMMOVEABLE
+            let _ = pack.set_block_extras(SD_NS, path, ex)
+        } else if sp.kind == .KeyButton {
+            let _ = pack.set_block_state_props(SD_NS, path, [h_face])
+        }
+
+        if block_is_drawer(sp) || sp.kind == .Controller || sp.kind == .ControllerIo {
+            let ex: content.BlockExtras = content.block_extras_default()
+            ex.push_reaction = content.PUSH_IMMOVEABLE
+            let _ = pack.set_block_extras(SD_NS, path, ex)
+        }
+
         def_register_block_shapes(mut pack, path, sp)
 
-        let idef: content.ItemDef = def_make_item(64u16, content.ITEM_BLOCK_ITEM, sp.framed, i + 1u32)
+        let iflags: u32 = match sp.kind {
+            .StandardDrawer => content.ITEM_NO_CONTAINER_WHEN_META | content.ITEM_USE_ON_HOOK,
+            .CompactingDrawer => content.ITEM_NO_CONTAINER_WHEN_META,
+            .Trim => content.ITEM_USE_ON_HOOK,
+            _ => 0u32,
+        }
+        let idef: content.ItemDef = def_make_item(64u16, content.ITEM_BLOCK_ITEM, sp.framed, i + 1u32, iflags)
         if sp.framed {
             pack.add_item(SD_NS, path, idef)
         } else {
