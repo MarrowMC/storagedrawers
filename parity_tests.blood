@@ -289,3 +289,26 @@ test "sd_overlay_mesh_instance_packs_light_0_to_240" {
     let hi: marrow.MeshInstance = rnd_make_inst([0.5f64, 64.5f64, 0.0f64], cam, q, 1.0f32, 1.0f32, uv, 0xFFFF_FFFFu32, 20u8, 99u8)
     assert hi.light_mat[0u64] == 240u8 && hi.light_mat[1u64] == 240u8
 }
+
+test "sd_simhost_shutdown_skips_gpu_on_dedicated_server" {
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        // A marker mimic shows whether `on_shutdown` reached `Gpu.clear_block_mimics`.
+        assert marrow.Gpu.set_block_mimic(0i32, 1i32, 64i32, 1i32, 1u32)
+        on_init()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = s.host_caps_mask & (std.u64.MAX ^ marrow.CALLER_CAP_GPU)
+        })
+        on_shutdown()
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.block_mimics.len() }) == 1u64
+
+        // With a client attached, the same hook still clears them.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = s.host_caps_mask | marrow.CALLER_CAP_GPU
+        })
+        on_init()
+        on_shutdown()
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.block_mimics.len() }) == 0u64
+    }
+    marrow.sim_close(move sim)
+}
