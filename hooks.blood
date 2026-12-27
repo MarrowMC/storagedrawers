@@ -1350,7 +1350,10 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     hk_close_screen_and_refund(mut sl[0u64], now, true)
     let _ = hk_flush_pending_drops(mut sl[0u64])
     portbus_unregister_all(mut sl[0u64].ports)
-    sl[0u64].render.destroy()
+    // Dedicated servers have no `Gpu` service: calling it there traps and skips the rest.
+    if (marrow.Core.host_caps_mask() & marrow.CALLER_CAP_GPU) != 0u64 {
+        sl[0u64].render.destroy()
+    }
     sl[0u64].local_c2s.clear()
     sl[0u64].pending_inv.clear()
     marrow.state_release<std.Box<SdLiveState>>(move lease)
