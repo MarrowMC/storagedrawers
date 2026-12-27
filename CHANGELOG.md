@@ -2,6 +2,14 @@
 
 All notable changes to Storage Drawers (Unofficial Marrow Port) are documented here.
 
+## 2026-12-27 v0.0.3
+
+### Highlights
+
+- A dedicated server shuts the mod down cleanly, without an error and without skipping the rest of the shutdown. ([#5](https://github.com/MarrowMC/storagedrawers/pull/5))
+
+**Full Changelog**: https://github.com/MarrowMC/storagedrawers/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights

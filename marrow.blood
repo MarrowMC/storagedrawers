@@ -2,7 +2,7 @@
 Mod {
     id: "storagedrawers"
     name: "Storage Drawers (Unofficial Marrow Port)"
-    version: "0.0.2"
+    version: "0.0.3"
     description: "Interactive compartment storage: 1x1, 1x2, 2x2, half, compacting, and framed drawers, controllers, upgrades, keys, and keyrings. Unofficial Marrow port of Storage Drawers."
     license: "MIT"
     authors: ["MarrowMC"]
