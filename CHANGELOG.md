@@ -7,6 +7,8 @@ All notable changes to Storage Drawers (Unofficial Marrow Port) are documented h
 ### Highlights
 
 - A dedicated server shuts the mod down cleanly, without an error and without skipping the rest of the shutdown. ([#5](https://github.com/MarrowMC/storagedrawers/pull/5))
+- Framed blocks keep their materials when you pick them with the middle mouse button in Creative. ([#8](https://github.com/MarrowMC/storagedrawers/pull/8))
+- Requires Marrow `v0.3.19` or newer.
 
 **Full Changelog**: https://github.com/MarrowMC/storagedrawers/compare/v0.0.2...v0.0.3
 
