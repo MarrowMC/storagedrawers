@@ -99,6 +99,8 @@ pub struct SdLiveState {
     pub saved_revision: u64
     /// True when `.PortIo` mutated drawers and blockstates/comparators need syncing.
     pub port_io_dirty: bool
+    /// True when framed-block `WorldWrite.block_set_pick_item` overrides need re-syncing (e.g. after `on_chunk_load`).
+    pub pick_items_dirty: bool
     /// Cached network channel hash (`storagedrawers:main`).
     pub net_ch: u64
     /// Cached `minecraft:item` entity type hash.
@@ -149,6 +151,7 @@ pub fn SdLiveState.new_boxed() -> std.Box<SdLiveState> {
         rates: Vec.new<RateEntry>(),
         saved_revision: 0u64,
         port_io_dirty: false,
+        pick_items_dirty: false,
         net_ch: marrow.channel_hash(SD_NET_CHANNEL_NAME),
         item_entity_hash: content.id_hash_full("minecraft:item"),
         slowness_hash: content.id_hash_full("minecraft:slowness"),
@@ -514,6 +517,86 @@ priv fn hk_close_screen_and_refund(mut st: SdLiveState, now: u64, notify_host: b
     }
 }
 
+priv fn hk_clear_pick_item(pos: BlockCoord) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.block_set_pick_item(pos.dim, pos.x, pos.y, pos.z, 0u64, 0u32)
+}
+
+priv fn hk_sync_frame_pick_item(mut st: SdLiveState, pos: BlockCoord, block_idx: u32, fd: FrameData) needs { marrow.WorldWrite } {
+    if fd.is_empty() {
+        hk_clear_pick_item(pos)
+        return
+    }
+    let mid: u32 = st.meta.intern_frame_with_catalog(fd, st.ids, st.items)
+    if mid == 0u32 || mid == marrow.META_ID_INVALID { return }
+    let .Some(live_m) = hk_prepare_meta_for_host(mut st, mid) else { return }
+    let _ = marrow.WorldWrite.block_set_pick_item(pos.dim, pos.x, pos.y, pos.z, st.ids.block_hash(block_idx), live_m)
+}
+
+priv fn hk_clear_all_framed_pick_items(w: SdWorld) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        if !w.drawers[i].frame.is_empty() { hk_clear_pick_item(w.drawers[i].pos) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < w.trims.len() {
+        if !w.trims[i].frame.is_empty() { hk_clear_pick_item(w.trims[i].pos) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < w.controllers.len() {
+        if !w.controllers[i].frame.is_empty() { hk_clear_pick_item(w.controllers[i].pos) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < w.ios.len() {
+        if !w.ios[i].frame.is_empty() { hk_clear_pick_item(w.ios[i].pos) }
+        i += 1u64
+    }
+}
+
+priv fn hk_sync_all_framed_pick_items(mut st: SdLiveState) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < st.world.drawers.len() {
+        let fd: FrameData = st.world.drawers[i].frame
+        if !fd.is_empty() {
+            let p: BlockCoord = st.world.drawers[i].pos
+            let bi: u32 = st.world.drawers[i].block_idx
+            hk_sync_frame_pick_item(mut st, p, bi, fd)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.trims.len() {
+        let fd: FrameData = st.world.trims[i].frame
+        if !fd.is_empty() {
+            let p: BlockCoord = st.world.trims[i].pos
+            let bi: u32 = st.world.trims[i].block_idx
+            hk_sync_frame_pick_item(mut st, p, bi, fd)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.controllers.len() {
+        let fd: FrameData = st.world.controllers[i].frame
+        if !fd.is_empty() {
+            let p: BlockCoord = st.world.controllers[i].pos
+            let bi: u32 = st.world.controllers[i].block_idx
+            hk_sync_frame_pick_item(mut st, p, bi, fd)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.ios.len() {
+        let fd: FrameData = st.world.ios[i].frame
+        if !fd.is_empty() {
+            let p: BlockCoord = st.world.ios[i].pos
+            let bi: u32 = st.world.ios[i].block_idx
+            hk_sync_frame_pick_item(mut st, p, bi, fd)
+        }
+        i += 1u64
+    }
+}
 priv fn hk_send_frame_tracking(st: SdLiveState, pos: BlockCoord, fd: FrameData) needs { marrow.Net } {
     let pkt: Vec<u8> = encode_s2c_frame_sync(pos, fd)
     let _ = marrow.Net.send_tracking(pos.dim, pos.x >> 4i32, pos.z >> 4i32, st.net_ch, pkt.view_of())
@@ -1528,6 +1611,10 @@ priv fn hk_on_server_tick(mut st: SdLiveState) needs { marrow.Core, marrow.World
         st.port_io_dirty = false
         hk_sync_all_drawers(mut st)
     }
+    if st.pick_items_dirty {
+        st.pick_items_dirty = false
+        hk_sync_all_framed_pick_items(mut st)
+    }
 
     // Release depressed key buttons after 10 ticks.
     let bi: u64 = 0u64
@@ -1641,7 +1728,10 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
                 hk_sync_drawer_world_state(mut st, di)
             }
             portbus_publish_drawer(mut st.ports, node)
-            if !node.frame.is_empty() { hk_send_frame_tracking(st, pos, node.frame) }
+            if !node.frame.is_empty() {
+                hk_send_frame_tracking(st, pos, node.frame)
+                hk_sync_frame_pick_item(mut st, pos, bi, node.frame)
+            }
             marrow.Save.mark_dirty()
         }
         .CompactingDrawer => {
@@ -1654,13 +1744,19 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
                 hk_sync_drawer_world_state(mut st, di)
             }
             portbus_publish_drawer(mut st.ports, node)
-            if !node.frame.is_empty() { hk_send_frame_tracking(st, pos, node.frame) }
+            if !node.frame.is_empty() {
+                hk_send_frame_tracking(st, pos, node.frame)
+                hk_sync_frame_pick_item(mut st, pos, bi, node.frame)
+            }
             marrow.Save.mark_dirty()
         }
         .Trim => {
             let fd: FrameData = st.meta.get_frame(item_mid) ?? FrameData.empty()
             st.world.put_trim(TrimNode { pos: pos, block_idx: bi, frame: fd })
-            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
+            if !fd.is_empty() {
+                hk_send_frame_tracking(st, pos, fd)
+                hk_sync_frame_pick_item(mut st, pos, bi, fd)
+            }
             marrow.Save.mark_dirty()
         }
         .Controller => {
@@ -1669,14 +1765,20 @@ priv fn hk_on_block_place(mut st: SdLiveState) needs { marrow.Core, marrow.World
             cn.frame = fd
             st.world.put_controller(move cn)
             portbus_register_dynamic(mut st.ports, pos, 0u32)
-            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
+            if !fd.is_empty() {
+                hk_send_frame_tracking(st, pos, fd)
+                hk_sync_frame_pick_item(mut st, pos, bi, fd)
+            }
             marrow.Save.mark_dirty()
         }
         .ControllerIo => {
             let fd: FrameData = st.meta.get_frame(item_mid) ?? FrameData.empty()
             st.world.put_io(ControllerIoNode { pos: pos, block_idx: bi, frame: fd, bound: ControllerBinding.empty() })
             portbus_register_dynamic(mut st.ports, pos, 0u32)
-            if !fd.is_empty() { hk_send_frame_tracking(st, pos, fd) }
+            if !fd.is_empty() {
+                hk_send_frame_tracking(st, pos, fd)
+                hk_sync_frame_pick_item(mut st, pos, bi, fd)
+            }
             marrow.Save.mark_dirty()
         }
         .FramingTable => {
@@ -1758,7 +1860,10 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
         }
         portbus_unregister_one(mut st.ports, pos)
         let .Some(d) = st.world.remove_drawer(pos) else { return }
-        if !d.frame.is_empty() { hk_send_frame_tracking(st, pos, FrameData.empty()) }
+        if !d.frame.is_empty() {
+            hk_send_frame_tracking(st, pos, FrameData.empty())
+            hk_clear_pick_item(pos)
+        }
         // Drawers have no vanilla block loot table, so emit drops on both player and
         // committed (non-cancellable) removals to avoid voiding stored contents.
         marrow.Core.suppress_vanilla_drops()
@@ -1798,6 +1903,7 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
     if st.world.remove_trim(pos) is .Some(tr) {
         if !tr.frame.is_empty() {
             hk_send_frame_tracking(st, pos, FrameData.empty())
+            hk_clear_pick_item(pos)
             marrow.Core.suppress_vanilla_drops()
             if !creative {
                 let mid: u32 = st.meta.intern_frame_with_catalog(tr.frame, st.ids, st.items)
@@ -1812,6 +1918,7 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
         portbus_unregister_one(mut st.ports, pos)
         if !cfd.is_empty() {
             hk_send_frame_tracking(st, pos, FrameData.empty())
+            hk_clear_pick_item(pos)
             marrow.Core.suppress_vanilla_drops()
             if !creative {
                 let mid: u32 = st.meta.intern_frame_with_catalog(cfd, st.ids, st.items)
@@ -1826,6 +1933,7 @@ priv fn hk_on_block_break(mut st: SdLiveState) needs { marrow.Core, marrow.World
         portbus_unregister_one(mut st.ports, pos)
         if !io.frame.is_empty() {
             hk_send_frame_tracking(st, pos, FrameData.empty())
+            hk_clear_pick_item(pos)
             marrow.Core.suppress_vanilla_drops()
             if !creative {
                 let mid: u32 = st.meta.intern_frame_with_catalog(io.frame, st.ids, st.items)
@@ -2370,6 +2478,7 @@ priv fn hk_on_item_action(mut st: SdLiveState) needs { marrow.Core, marrow.World
                         }
                     }
                     let nd: DrawerNode = st.world.drawers[di]
+                    hk_sync_frame_pick_item(mut st, nd.pos, nd.block_idx, nd.frame)
                     let np: str = block_path(nd.block_idx)
                     let fn_s: str = face_name(nd.facing)
                     if marrow.WorldRead.block_state_id("storagedrawers:${np}[facing=${fn_s}]") is .Some(nsid) {
@@ -2508,12 +2617,13 @@ priv fn hk_on_item_tooltip(mut st: SdLiveState) needs { marrow.Core, marrow.Ui, 
     render_item_tooltip(ctx, st.ids, st.items, mut st.meta, st.cfg)
 }
 
-/// Marks controllers dirty when a chunk loads.
+/// Marks controllers and framed pick-block overrides dirty when a chunk loads.
 pub fn on_chunk_load() needs { marrow.Core } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<SdLiveState>>(move lease)
     let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
     sl[0u64].world.mark_all_controllers_dirty()
+    sl[0u64].pick_items_dirty = true
 }
 
 /// Marks controllers dirty when a chunk unloads.
@@ -2535,6 +2645,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
 }
 
 priv fn hk_on_world_load(mut st: SdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    hk_clear_all_framed_pick_items(st.world)
     st.screen = ScreenSession.closed()
     st.local_c2s.clear()
     st.pending_inv.clear()
@@ -2602,6 +2713,8 @@ priv fn hk_on_world_load(mut st: SdLiveState) needs { marrow.Core, marrow.WorldR
                 fti += 1u64
             }
             portbus_register_all(mut st.ports, st.world)
+            hk_sync_all_framed_pick_items(mut st)
+            st.pick_items_dirty = true
             st.port_io_dirty = true
             st.render.last_frame_rev = std.u64.MAX
             st.saved_revision = st.world.revision
