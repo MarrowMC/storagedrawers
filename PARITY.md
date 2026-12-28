@@ -5,7 +5,7 @@
 - **Pinned branch / version:** `26.3` / `26.3.0.2` (Minecraft `26.3`)
 - **Pinned commit SHA:** `3af5f8e81e381b3aa4c58113362e57b69c3e7e8a`
 - **License:** MIT (`LICENSE` blob `ff94e860a7e450a807a1d21b353aa8285862f9f3`)
-- **Target:** Standalone vanilla Minecraft `26.4.1` on Marrow `0.3.7` (verified on post-`v0.3.7` `main` snapshot `94aee11e`, `SDK_SCHEMA_HASH = 0x64A2ADAA27C2D0CB`, staged for Marrow `v0.3.8+`)
+- **Target:** Standalone vanilla Minecraft `26.4.1` on Marrow `v0.3.22` (`sdk: "^0.3.19"` for `WorldWrite.block_set_pick_item`; prior live E2E baseline `94aee11e` / `v0.3.8`)
 - **Parity status:** `100%` complete (`0` `todo`, `0` `blocked`).
 
 ## Summary Counts
@@ -36,9 +36,9 @@
 | Controller & Controller IO | 2 | `controller`, `controller_io` | `controller` has `facing`; full cube, hardness 4 / blast 5, pickaxe, `BlockSound.Stone`, `PUSH_IMMOVEABLE` | `done` |
 | Framing Table | 1 | `framing_table` | 2-block-wide `MBSP` `part=right,left`, `MBLX` `PARTNER_CCW_HORIZONTAL` + `PUSH_IMMOVEABLE`, 2-box `MSH2`, hardness 3 / blast 4, axe, `BlockSound.Wood` | `done` |
 | Key Buttons | 3 | `keybutton_drawer`, `keybutton_quantify`, `keybutton_concealment` | `MBSP` `face=floor,wall,ceiling` + `facing` + `powered`, 24-variant 10x10x2 / 10x10x1 `MSH2`, `RENDER_CUTOUT`, 10-tick press, toggles adjacent controller/IO | `done` |
-| Framed standard drawers | 6 | `framed_{full,half}_drawers_{1,2,4}` | Hidden from creative tab, `Gpu.set_block_materials` (`MAT_MATCH_TINT_INDEX` 0/1/2), `marrow:retextured` item model, `FrameData` persisted & synced over `Net` | `done` |
+| Framed standard drawers | 6 | `framed_{full,half}_drawers_{1,2,4}` | Hidden from creative tab, `Gpu.set_block_materials` (`MAT_MATCH_TINT_INDEX` 0/1/2), `marrow:retextured` item model, `FrameData` persisted, synced over `Net`, and preserved on pick-block via `WorldWrite.block_set_pick_item` | `done` |
 | Framed compacting drawers | 4 | `framed_compacting_{drawers,half_drawers}_{2,3}` | Hidden from creative tab, `MBSP` `slots=open1..3`, `Gpu.set_block_materials` + translucent shading overlays + `marrow:retextured` item model | `done` |
-| Framed trim / controller / controller IO | 3 | `framed_trim`, `framed_controller`, `framed_controller_io` | Hidden from creative tab, `Gpu.set_block_materials` + `marrow:retextured` item model + `Net` sync | `done` |
+| Framed trim / controller / controller IO | 3 | `framed_trim`, `framed_controller`, `framed_controller_io` | Hidden from creative tab, `Gpu.set_block_materials` + `marrow:retextured` item model + `Net` sync + `WorldWrite.block_set_pick_item` pick-block | `done` |
 | Internal `meta_*` dummy blocks | 43 | `meta_*` (excluded) | Upstream-only `ModelManager` baking air blocks; not needed on Marrow | `done` |
 
 ## 2. Standalone Items (59 total)

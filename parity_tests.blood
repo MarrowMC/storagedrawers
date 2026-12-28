@@ -312,3 +312,88 @@ test "sd_simhost_shutdown_skips_gpu_on_dedicated_server" {
     }
     marrow.sim_close(move sim)
 }
+
+priv fn pt_intern_frame_i7(mut st: SdLiveState, fd: FrameData) -> u32 {
+    st.meta.intern_frame_with_catalog(fd, st.ids, st.items)
+}
+
+test "issue_7_framed_blocks_preserve_materials_on_pick_block" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let oak: u64 = content.id_hash_full("minecraft:oak_planks")
+    let gold: u64 = content.id_hash_full("minecraft:gold_block")
+    let fd: FrameData = FrameData {
+        side_hash: stone, side_meta: 0u32,
+        trim_hash: oak, trim_meta: 0u32,
+        front_hash: gold, front_meta: 0u32,
+    }
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    let fmid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let .Some(lease) = marrow.state_claim<std.Box<SdLiveState>>() { SdLiveState.new_boxed() } else { assert false; return }
+        let sl: [SdLiveState] = std.Box.view_of_mut<SdLiveState>(mut lease.value)
+        fmid = pt_intern_frame_i7(mut sl[0u64], fd)
+        marrow.state_release<std.Box<SdLiveState>>(move lease)
+    }
+    assert fmid != 0u32
+
+    // Place all 5 framed block kinds at x = 0..5.
+    let kinds: [u32; 5] = [
+        BLK_FRAMED_DRAWER_BASE,
+        BLK_FRAMED_COMP_2,
+        BLK_FRAMED_TRIM,
+        BLK_FRAMED_CONTROLLER,
+        BLK_FRAMED_CONTROLLER_IO,
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let bh: u64 = ids.block_hash(kinds[i])
+        let x: i32 = i.to_i32()
+        marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, x, 64i32, 0i32, content.FACE_SOUTH, 0u32, bh, bh, fmid))
+        provide { marrow.SimHost(sim) } { on_block_place() }
+        let .Some((ph, pm)) = marrow.sim_block_pick_item(sim, 0i32, x, 64i32, 0i32) else { assert false; return }
+        assert ph == bh && pm != 0u32 && pm != marrow.META_ID_INVALID
+        i += 1u64
+    }
+
+    // Unframed drawer at x = 6 sets no override.
+    let oak1: u64 = ids.block_hash(0u32)
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 6i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    assert marrow.sim_block_pick_item(sim, 0i32, 6i32, 64i32, 0i32) is .None
+
+    // Save, clear simulated pick items, and reload -> all 5 re-applied (and chunk_load + server_tick also re-applies).
+    provide { marrow.SimHost(sim) } {
+        on_world_save()
+        for k in 0i32..5i32 {
+            let _ = marrow.WorldWrite.block_set_pick_item(0i32, k, 64i32, 0i32, 0u64, 0u32)
+        }
+        on_world_load()
+    }
+    for k in 0i32..5i32 {
+        assert marrow.sim_block_pick_item(sim, 0i32, k, 64i32, 0i32) is .Some(_)
+    }
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.block_set_pick_item(0i32, 2i32, 64i32, 0i32, 0u64, 0u32)
+        on_chunk_load()
+        on_server_tick()
+    }
+    assert marrow.sim_block_pick_item(sim, 0i32, 2i32, 64i32, 0i32) is .Some(_)
+
+    // Breaking each of the 5 framed blocks clears its override.
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let bh: u64 = ids.block_hash(kinds[j])
+        let x: i32 = j.to_i32()
+        marrow.sim_set_event_context(sim, pt_ev(21u16, 1u32, x, 64i32, 0i32, content.FACE_SOUTH, 0u32, bh, 0u64, 0u32))
+        provide { marrow.SimHost(sim) } { on_block_break() }
+        assert marrow.sim_block_pick_item(sim, 0i32, x, 64i32, 0i32) is .None
+        j += 1u64
+    }
+
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+}
