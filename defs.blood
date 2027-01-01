@@ -61,8 +61,8 @@ priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
         .Trim => if sp.framed { 0u32 } else { content.BLK_OPAQUE | content.BLK_TICKLESS },
         .Controller => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
         .ControllerIo => if sp.framed { 0u32 } else { content.BLK_OPAQUE },
-        .FramingTable => content.BLK_SUB_BOX_SHAPE,
-        .KeyButton => content.BLK_SUB_BOX_SHAPE | content.BLK_NO_COLLISION,
+        .FramingTable => content.BLK_SUB_BOX_SHAPE | content.BLK_CONSUME_USE_CLIENT,
+        .KeyButton => content.BLK_SUB_BOX_SHAPE | content.BLK_NO_COLLISION | content.BLK_CONSUME_USE_CLIENT,
     }
     let state_bits: u16 = match sp.kind {
         .StandardDrawer => content.STATE_FACING,
