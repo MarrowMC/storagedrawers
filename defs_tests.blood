@@ -82,6 +82,21 @@ test "sd_register_content_builds_valid_mcnt" {
     assert res is .Ok(_)
     let raw: Vec<u8> = build_content_defs()
     assert raw.len() > 1024u64
+
+    // Only blocks that cancel right-click on all faces opt into BLK_CONSUME_USE_CLIENT.
+    // Drawers and controllers keep non-sneak block placement on non-front faces; trim and
+    // controller I/O are non-interactive.
+    let consume_cnt: u32 = 0u32
+    let i: u32 = 0u32
+    while i < SD_BLOCK_COUNT {
+        let sp: BlockSpec = block_spec(i)
+        let has_flag: bool = (def_make_block(sp).flags & content.BLK_CONSUME_USE_CLIENT) != 0u32
+        let expect_flag: bool = sp.kind == .FramingTable || sp.kind == .KeyButton
+        assert has_flag == expect_flag
+        if has_flag { consume_cnt += 1u32 }
+        i += 1u32
+    }
+    assert consume_cnt == 4u32
 }
 
 test "sd_face_slot_hit_all_four_cardinals_and_trim" {
